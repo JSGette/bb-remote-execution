@@ -204,12 +204,16 @@ func BenchmarkGoBuild(b *testing.B) {
 	cfg.matrix(b, "go", func(b *testing.B, method, mode string) {
 		g := &goBuild{goProject: project}
 		cfg.measure(b, method, mode, g.job())
-		divisor := float64(b.N*cfg.slots) * 1000
-		b.ReportMetric(float64(g.compileNS.Load())/divisor, "compile-us/action")
-		b.ReportMetric(float64(g.linkNS.Load())/divisor, "link-us/action")
-		b.ReportMetric(float64(g.verifyNS.Load())/divisor, "verify-us/action")
-		b.ReportMetric(float64(g.collectNS.Load())/divisor, "collect-us/action")
+		g.report(b, cfg.slots)
 	})
+}
+
+func (g *goBuild) report(b *testing.B, slots int) {
+	divisor := float64(b.N*slots) * 1000
+	b.ReportMetric(float64(g.compileNS.Load())/divisor, "compile-us/action")
+	b.ReportMetric(float64(g.linkNS.Load())/divisor, "link-us/action")
+	b.ReportMetric(float64(g.verifyNS.Load())/divisor, "verify-us/action")
+	b.ReportMetric(float64(g.collectNS.Load())/divisor, "collect-us/action")
 }
 
 func TestGoSourceGenerator(t *testing.T) {

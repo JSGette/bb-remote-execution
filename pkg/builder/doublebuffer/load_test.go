@@ -172,8 +172,7 @@ func (w workload) measure(b *testing.B, method, mode string, job loadCase) {
 			})
 		}
 	}
-	stores := make([]*NativeStorage, w.slots)
-	metrics := make([]*measuredStorage, w.slots)
+	stores := make([]benchmarkStorage, w.slots)
 	for i := range stores {
 		s, err := NewNativeStorageWithBudget(b.TempDir(), f, files, budget)
 		if err != nil {
@@ -183,13 +182,26 @@ func (w workload) measure(b *testing.B, method, mode string, job loadCase) {
 		if templates != nil {
 			s.UseTemplates(templates)
 		}
-		metrics[i] = &measuredStorage{Storage: s}
 		b.Cleanup(func() {
 			if err := s.Close(); err != nil {
 				b.Error(err)
 			}
 		})
 	}
+	w.measureStores(b, mode, job, stores)
+}
+
+type benchmarkStorage interface {
+	Storage
+	InputPath(Lease) string
+}
+
+func (w workload) measureStores(b *testing.B, mode string, job loadCase, stores []benchmarkStorage) {
+	metrics := make([]*measuredStorage, len(stores))
+	for i, s := range stores {
+		metrics[i] = &measuredStorage{Storage: s}
+	}
+	f := job.source
 	if !w.cold {
 		for i, d := range job.roots {
 			l := Lease{ID: "warmup", Generation: uint64(i + 1)}
@@ -233,7 +245,7 @@ func (w workload) measure(b *testing.B, method, mode string, job loadCase) {
 	reportWaits(b, waits)
 }
 
-func (job loadCase) execute(ctx context.Context, slot *Slot, s *NativeStorage, mode string, waits []time.Duration) error {
+func (job loadCase) execute(ctx context.Context, slot *Slot, s benchmarkStorage, mode string, waits []time.Duration) error {
 	roots := job.roots
 	for i := range waits {
 		var hint *Hint

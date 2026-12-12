@@ -89,6 +89,53 @@ across runs. To isolate one method and mode, run
 BB_GO=1 BENCH='BenchmarkGoBuild/clone/lookahead' ./tools/benchmark-doublebuffer.sh
 ```
 
+## Compare against Buildbarn FUSE on Linux
+
+This comparison needs Python 3, Git, Go, Linux with `/dev/fuse` and an
+executable temporary directory. If direct mounts or `fusermount3` are already
+available, run `./tools/benchmark-go-fuse.py` from the repository root.
+On Linux hosts allowing unprivileged user namespaces the following command
+runs the entire comparison in a private mount namespace.
+
+```sh
+unshare --user --map-root-user --mount ./tools/benchmark-go-fuse.py
+```
+
+The driver compiles one test executable and runs seven cases in a rotating
+order for seven rounds. Defaults are 128 source fragments, five iterations
+per slot, one and four slots, and `GOMAXPROCS=4`. Set `--slots`, `--files`,
+`--iterations`, `--rounds` or `--procs` to change the experiment. Keep at least
+two iterations per slot to exercise overlap. Results are saved in a fresh
+temporary directory. To recompute the summary from a saved file, run
+
+```sh
+./tools/benchmark-go-fuse.py --summarize /path/to/samples.txt
+```
+
+To run only the mounted baseline and its lazy input test, use
+
+```sh
+BB_FUSE=1 GOMAXPROCS=4 unshare --user --map-root-user --mount \
+  go test -count=1 -run='^TestFUSE' -bench='^BenchmarkGoFUSE$' \
+  -benchtime=5x ./pkg/builder/doublebuffer
+```
+
+[BenchmarkGoFUSE](fuse_linux_test.go) checks the mounted filesystem type
+before timing. Each case shares one Buildbarn FUSE server across slots.
+Every action gets a new directory through the worker's shared directory
+creator. The worker's virtual filesystem resolves immutable CAS files on
+demand and stores writable files in a file-backed sector pool. The benchmark
+waits for removal before the next action on the same slot. Mount setup and
+teardown are outside the timer. FUSE has no speculative hints in this
+comparison. `BB_LATENCY` must be zero.
+
+The generated program, tool invocations, executable validation, SHA-256
+collection and timer boundaries are shared with `BenchmarkGoBuild`. For
+FUSE, `fetches/action` counts chunk reads, including repeated range reads
+from one archive. The native cases count whole file fetches. These counters
+are different units. Use `actions/s` and phase timings to compare backends.
+No remote scheduler, runner RPC, upload service or network CAS participates.
+
 ## Measure concurrent work
 
 Run the following separately on an idle Mac. The last command also tests
