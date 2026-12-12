@@ -343,6 +343,11 @@ func TestNativeRetryAfterMissingBlob(t *testing.T) {
 	if _, err := slot.Execute(t.Context(), a, nil); err == nil {
 		t.Fatal("missing blob accepted")
 	}
+	// Exercise actual reuse after the failed preparation even if the
+	// other bank is ready sooner.
+	if err := slot.waitClean(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
 	f.data[missing] = blob
 	c, err := slot.Execute(t.Context(), action(d), nil)
 	if err != nil || c.Lease.Bank != 0 || c.Lease.Generation != 2 {
@@ -396,7 +401,7 @@ func TestCloneIsolationAcrossBanksAndGenerations(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		a := action(d)
 		var hint *Hint
-		if i == 0 {
+		if i < 2 {
 			hint = &Hint{Root: d, Context: t.Context()}
 		}
 		a.Run = func(_ context.Context, l Lease) (Completion, error) {

@@ -69,6 +69,7 @@ type pending struct {
 	hint   Hint
 	cancel context.CancelFunc
 	done   chan error
+	prior  chan error // returned to the bank if canceled before cleanup finished
 }
 
 // Slot admits one foreground action. The controller owns all state except
@@ -81,6 +82,11 @@ type Slot struct {
 	staged  *pending
 	closed  bool
 	failure error
+
+	// OfferHint may access the idle bank only while the foreground
+	// callback is running and accepting a hint for this exact lease.
+	offerMu   sync.Mutex
+	accepting Lease
 }
 
 func New(storage Storage) *Slot { return &Slot{storage: storage} }
@@ -104,22 +110,87 @@ func (s *Slot) retire(l Lease) {
 	go func() { done <- s.storage.Clean(l) }()
 }
 
+func (s *Slot) cleaned(i int, err error) error {
+	s.banks[i].cleaning = nil
+	if err != nil {
+		return s.quarantine(fmt.Errorf("clean bank %d: %w", i, err))
+	}
+	return nil
+}
+
 // waitClean leaves a canceled wait retryable without losing a cleaner error.
 func (s *Slot) waitClean(ctx context.Context, i int) error {
-	b := &s.banks[i]
-	if b.cleaning == nil {
+	if s.banks[i].cleaning == nil {
 		return nil
 	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case err := <-b.cleaning:
-		b.cleaning = nil
-		if err != nil {
-			return s.quarantine(fmt.Errorf("clean bank %d: %w", i, err))
-		}
-		return nil
+	case err := <-s.banks[i].cleaning:
+		return s.cleaned(i, err)
 	}
+}
+
+// firstClean prefers alternation on ties. In particular a misprediction
+// must not strand an already clean bank behind a speculative teardown.
+func (s *Slot) firstClean(ctx context.Context) (int, error) {
+	a, b := s.next, 1-s.next
+	for _, i := range []int{a, b} {
+		select {
+		case err := <-s.banks[i].cleaning:
+			if err := s.cleaned(i, err); err != nil {
+				return 0, err
+			}
+		default:
+		}
+	}
+	if s.banks[a].cleaning == nil {
+		return a, nil
+	}
+	if s.banks[b].cleaning == nil {
+		return b, nil
+	}
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case err := <-s.banks[a].cleaning:
+		return a, s.cleaned(a, err)
+	case err := <-s.banks[b].cleaning:
+		return b, s.cleaned(b, err)
+	}
+}
+
+func validHint(h Hint) bool {
+	return h.Context != nil && h.Context.Err() == nil && h.Root != digest.BadDigest
+}
+
+// OfferHint accepts one late scheduler suggestion during Run. Requiring
+// the current lease prevents delayed responses from affecting later turns.
+func (s *Slot) OfferHint(current Lease, h Hint) bool {
+	s.offerMu.Lock()
+	defer s.offerMu.Unlock()
+	if current.ID == "" || current != s.accepting || !validHint(h) {
+		return false
+	}
+	s.accepting = Lease{}
+	s.stage(1-current.Bank, h)
+	return true
+}
+
+func (s *Slot) run(ctx context.Context, a Action, l Lease, next *Hint) (Completion, error) {
+	if next != nil && validHint(*next) {
+		s.stage(1-l.Bank, *next)
+	} else {
+		s.offerMu.Lock()
+		s.accepting = l
+		s.offerMu.Unlock()
+		defer func() {
+			s.offerMu.Lock()
+			s.accepting = Lease{}
+			s.offerMu.Unlock()
+		}()
+	}
+	return a.Run(ctx, l)
 }
 
 // stage chains preparation after the previous cleanup on the idle bank.
@@ -135,9 +206,16 @@ func (s *Slot) stage(i int, h Hint) {
 	b.cleaning = nil
 	go func() {
 		if cleaning != nil {
-			if err := <-cleaning; err != nil {
-				p.done <- fmt.Errorf("%w: clean bank %d: %w", ErrQuarantined, i, err)
+			select {
+			case <-ctx.Done():
+				p.prior = cleaning
+				p.done <- ctx.Err()
 				return
+			case err := <-cleaning:
+				if err != nil {
+					p.done <- fmt.Errorf("%w: clean bank %d: %w", ErrQuarantined, i, err)
+					return
+				}
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -172,7 +250,11 @@ func (s *Slot) resolve(ctx context.Context, root digest.Digest) (Lease, bool, er
 		if match && err == nil && p.hint.Context.Err() == nil && ctx.Err() == nil {
 			return p.lease, true, nil
 		}
-		s.retire(p.lease)
+		if p.prior != nil {
+			s.banks[p.lease.Bank].cleaning = p.prior
+		} else {
+			s.retire(p.lease)
+		}
 		return Lease{}, false, nil
 	}
 }
@@ -202,10 +284,14 @@ func (s *Slot) Execute(ctx context.Context, a Action, next *Hint) (Completion, e
 		return Completion{}, err
 	}
 	if !hit {
-		if err := s.waitClean(ctx, s.next); err != nil {
+		i, err := s.firstClean(ctx)
+		if err != nil {
 			return Completion{}, err
 		}
-		l = s.lease(s.next)
+		if err := ctx.Err(); err != nil {
+			return Completion{}, err
+		}
+		l = s.lease(i)
 		if err := s.storage.Prepare(ctx, l, a.Root); err != nil {
 			if errors.Is(err, ErrQuarantined) {
 				return Completion{}, s.quarantine(err)
@@ -219,9 +305,6 @@ func (s *Slot) Execute(ctx context.Context, a Action, next *Hint) (Completion, e
 		return Completion{}, err
 	}
 	s.next = 1 - l.Bank
-	if next != nil && next.Context != nil && next.Context.Err() == nil && next.Root != digest.BadDigest {
-		s.stage(s.next, *next)
-	}
 	// If the caller recovers a callback panic, this slot must still
 	// refuse further assignments. Let the original panic propagate.
 	finished := false
@@ -230,7 +313,7 @@ func (s *Slot) Execute(ctx context.Context, a Action, next *Hint) (Completion, e
 			s.quarantine(errors.New("execution interrupted before release"))
 		}
 	}()
-	result, err := a.Run(ctx, l)
+	result, err := s.run(ctx, a, l, next)
 	if err != nil {
 		return Completion{}, s.quarantine(fmt.Errorf("run: %w", err))
 	}

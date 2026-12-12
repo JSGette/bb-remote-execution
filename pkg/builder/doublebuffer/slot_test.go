@@ -47,7 +47,7 @@ func TestOverlapAndBackpressure(t *testing.T) {
 		var cleans atomic.Int32
 		slot := New(testStorage{clean: func(l Lease) error {
 			cleans.Add(1)
-			if l.Bank == 0 && l.Generation == 1 {
+			if l.Generation == 1 {
 				<-release
 			}
 			return nil
@@ -88,6 +88,7 @@ func TestOverlapAndBackpressure(t *testing.T) {
 			t.Fatal(err)
 		}
 		close(release)
+		synctest.Wait()
 		third, err := slot.Execute(ctx, action(root("third")), nil)
 		if err != nil {
 			t.Fatal(err)
@@ -150,7 +151,7 @@ func TestHintPromotion(t *testing.T) {
 					if mode == "hit" {
 						want = 1
 					}
-					if result.Lease.Bank != 1 || result.Lease.Generation != want {
+					if (mode == "hit" && result.Lease.Bank != 1) || result.Lease.Generation != want {
 						t.Fatal(result)
 					}
 				}
@@ -259,11 +260,10 @@ func TestQuarantine(t *testing.T) {
 func TestCleanupFailureAndCommandFailure(t *testing.T) {
 	for _, speculate := range []bool{false, true} {
 		failed := errors.New("unable to remove tree")
+		release := make(chan struct{})
 		s := New(testStorage{clean: func(l Lease) error {
-			if l.Bank == 0 {
-				return failed
-			}
-			return nil
+			<-release
+			return failed
 		}})
 		a := action(root("a"))
 		a.Run = func(_ context.Context, l Lease) (Completion, error) {
@@ -281,6 +281,7 @@ func TestCleanupFailureAndCommandFailure(t *testing.T) {
 		if _, err := s.Execute(t.Context(), action(root("b")), h); err != nil {
 			t.Fatal(err)
 		}
+		close(release)
 		if _, err := s.Execute(t.Context(), action(root("c")), nil); !errors.Is(err, failed) || !errors.Is(err, ErrQuarantined) {
 			t.Fatal(err)
 		}
@@ -309,4 +310,52 @@ func TestRecoveredRunnerPanicQuarantinesSlot(t *testing.T) {
 	if err := s.Close(); !errors.Is(err, ErrQuarantined) || cleans.Load() != 0 {
 		t.Fatal("unexpected release after panic", err)
 	}
+}
+
+func TestMispredictionUsesFirstCleanBank(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		block := make(chan struct{})
+		s := New(testStorage{clean: func(l Lease) error {
+			if l.Bank == 1 {
+				<-block
+			}
+			return nil
+		}})
+		start := action(root("first"))
+		start.Run = func(_ context.Context, l Lease) (Completion, error) {
+			h := Hint{root("wrong"), t.Context()}
+			stale := l
+			stale.Generation++
+			if s.OfferHint(stale, h) || !s.OfferHint(l, h) || s.OfferHint(l, h) {
+				t.Fatal("late hint acceptance")
+			}
+			synctest.Wait()
+			return Completion{Lease: l, Verified: true}, nil
+		}
+		c, err := s.Execute(t.Context(), start, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if s.OfferHint(c.Lease, Hint{root("late"), t.Context()}) {
+			t.Fatal("accepted after Run")
+		}
+		// First discard a staged tree, then cancel a hint waiting for that
+		// same tree's cleaner. Neither may delay work on bank zero.
+		for i := range 2 {
+			var h *Hint
+			if i == 0 {
+				h = &Hint{root("wrong"), t.Context()}
+			}
+			c, err = s.Execute(t.Context(), action(root("actual")), h)
+			if err != nil || c.Lease.Bank != 0 || c.Lease.Generation != uint64(i+2) {
+				t.Fatal(c, err)
+			}
+			synctest.Wait()
+		}
+		close(block)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
