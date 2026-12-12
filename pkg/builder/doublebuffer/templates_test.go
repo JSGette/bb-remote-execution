@@ -31,7 +31,7 @@ func (f *fixture) withChild(name string, d digest.Digest) digest.Digest {
 	return f.record(&re.Directory{Directories: []*re.DirectoryNode{{Name: name, Digest: d.GetProto()}}})
 }
 
-// Only the test emulates directory cloning on Linux. Use the actual
+// Emulate directory cloning unless explicitly testing it on APFS. Use the actual
 // template files, without going through the input fetcher.
 type fixtureClone struct{ filesystem.DirectoryCloser }
 
@@ -72,7 +72,7 @@ func TestTemplateCloneAcrossDifferentRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS != "darwin" {
+	if runtime.GOOS != "darwin" || os.Getenv("BB_TEMPLATES") != "1" {
 		templates.dir = fixtureClone{templates.dir}
 	}
 	s, err := NewNativeStorageWithBudget(t.TempDir(), f, f, budget)

@@ -10,12 +10,40 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/buildbarn/bb-remote-execution/pkg/cas"
 	"github.com/buildbarn/bb-storage/pkg/digest"
 )
+
+// Include background jobs and final drain in work metrics. These durations
+// overlap, so their sum can exceed elapsed time.
+type measuredStorage struct {
+	Storage
+	prepareNS, cleanNS atomic.Int64
+}
+
+func (s *measuredStorage) Prepare(ctx context.Context, l Lease, d digest.Digest) error {
+	start := time.Now()
+	err := s.Storage.Prepare(ctx, l, d)
+	s.prepareNS.Add(time.Since(start).Nanoseconds())
+	return err
+}
+
+func (s *measuredStorage) Clean(l Lease) error {
+	start := time.Now()
+	err := s.Storage.Clean(l)
+	s.cleanNS.Add(time.Since(start).Nanoseconds())
+	return err
+}
+
+func reportWaits(b *testing.B, waits []time.Duration) {
+	sort.Slice(waits, func(i, j int) bool { return waits[i] < waits[j] })
+	b.ReportMetric(float64(waits[(len(waits)-1)/2].Nanoseconds())/1000, "p50-ready-us")
+	b.ReportMetric(float64(waits[(95*len(waits)-1)/100].Nanoseconds())/1000, "p95-ready-us")
+}
 
 // BenchmarkWorkspace includes foreground preparation, actual file operations,
 // all cleanup (including the final drain), and speculative work. The runner
@@ -70,7 +98,8 @@ func benchmarkWorkspace(b *testing.B, method string, count int, delay time.Durat
 		}
 	}
 	f.gets.Store(0)
-	slot := New(s)
+	measured := &measuredStorage{Storage: s}
+	slot := New(measured)
 	waits := make([]time.Duration, 0, b.N)
 	var expected uint64
 	var start time.Time
@@ -113,16 +142,16 @@ func benchmarkWorkspace(b *testing.B, method string, count int, delay time.Durat
 			}
 		}
 		start = time.Now()
-		result, err := slot.Execute(ctx, a, hint)
-		if err != nil {
-			b.Fatal(err)
-		}
 		if mode == "serial" {
-			// Wait for this bank and keep using it. No overlap is possible.
-			slot.next = result.Lease.Bank
-			if err := slot.waitClean(ctx, slot.next); err != nil {
+			// Start the ready timer before waiting for the preceding
+			// cleanup. Leave the final cleanup to the common drain.
+			slot.next = 0
+			if err := slot.waitClean(ctx, 0); err != nil {
 				b.Fatal(err)
 			}
+		}
+		if _, err := slot.Execute(ctx, a, hint); err != nil {
+			b.Fatal(err)
 		}
 	}
 	if err := slot.Close(); err != nil {
@@ -132,8 +161,8 @@ func benchmarkWorkspace(b *testing.B, method string, count int, delay time.Durat
 	if err := s.Close(); err != nil {
 		b.Fatal(err)
 	}
-	sort.Slice(waits, func(i, j int) bool { return waits[i] < waits[j] })
-	b.ReportMetric(float64(waits[(len(waits)-1)/2].Nanoseconds())/1000, "p50-ready-us")
-	b.ReportMetric(float64(waits[(95*len(waits)-1)/100].Nanoseconds())/1000, "p95-ready-us")
+	reportWaits(b, waits)
+	b.ReportMetric(float64(measured.cleanNS.Load())/float64(b.N)/1000, "clean-us/op")
+	b.ReportMetric(float64(measured.prepareNS.Load())/float64(b.N)/1000, "prepare-us/op")
 	b.ReportMetric(float64(f.gets.Load())/float64(b.N), "fetches/op")
 }
