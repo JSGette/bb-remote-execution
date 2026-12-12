@@ -1,12 +1,13 @@
 package doublebuffer
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"io"
+	"math"
 	"os"
 	"sync"
 
@@ -22,68 +23,190 @@ type cacheKey struct {
 }
 
 type cloneEntry struct {
-	mu   sync.Mutex
-	key  cacheKey
-	name path.Component
+	key      cacheKey
+	name     path.Component
+	loading  chan struct{}
+	users    int
+	position *list.Element
 }
 
-// CloneCache is a direct-mapped cache for one trust domain. Each bucket
-// holds at most one file, including its in-progress download. Its lock
-// pins the file until Clonefile returns. The directory must be fresh,
-// private to this process and on the same APFS volume as the banks.
+// CacheLimits bounds both published entries and in-flight reservations.
+type CacheLimits struct {
+	Files       int
+	Bytes       int64
+	MaxFileSize int64
+}
+
+// CloneCache is a private LRU for one trust domain. Its directory must be
+// fresh, worker-only and on the same APFS volume as the workspaces. Only
+// metadata is protected by mu. No filesystem or CAS call holds the lock.
 type CloneCache struct {
-	base        cas.FileFetcher
-	private     filesystem.Directory
-	seed        maphash.Seed
-	entries     []cloneEntry
-	maxFileSize int64
+	base    cas.FileFetcher
+	private filesystem.Directory
+	limits  CacheLimits
+
+	mu       sync.Mutex
+	entries  map[cacheKey]*cloneEntry
+	lru      list.List
+	bytes    int64
+	evicting chan struct{}
+	failure  error
 }
 
-// NewCloneCache bounds logical storage by buckets * maxFileSize. Larger
-// inputs bypass the cache and go directly through the supplied CAS fetcher.
-// Use a direct CAS fetcher, never a hardlinking or shared writable fetcher.
-func NewCloneCache(base cas.FileFetcher, private filesystem.Directory, buckets int, maxFileSize int64) (*CloneCache, error) {
-	if base == nil || private == nil || buckets <= 0 || maxFileSize < 0 {
+// NewCloneCache retains the original per-file configuration.
+func NewCloneCache(base cas.FileFetcher, private filesystem.Directory, files int, maxFileSize int64) (*CloneCache, error) {
+	if files <= 0 || maxFileSize < 0 || maxFileSize > math.MaxInt64/int64(files) {
+		return nil, errors.New("invalid cache size")
+	}
+	return NewBoundedCloneCache(base, private, CacheLimits{Files: files, Bytes: int64(files) * maxFileSize, MaxFileSize: maxFileSize})
+}
+
+// NewBoundedCloneCache requires a trusted direct CAS fetcher that creates
+// files exclusively via OpenAppend, writes sequentially and closes before
+// returning. The stock cas.NewCASFileFetcher satisfies this contract.
+func NewBoundedCloneCache(base cas.FileFetcher, private filesystem.Directory, limits CacheLimits) (*CloneCache, error) {
+	if base == nil || private == nil || limits.Files <= 0 || limits.Bytes < 0 || limits.MaxFileSize < 0 {
 		return nil, errors.New("invalid clone cache configuration")
 	}
-	return &CloneCache{base: base, private: private, seed: maphash.MakeSeed(), entries: make([]cloneEntry, buckets), maxFileSize: maxFileSize}, nil
+	return &CloneCache{base: base, private: private, limits: limits, entries: make(map[cacheKey]*cloneEntry)}, nil
+}
+
+func (c *CloneCache) remove(name path.Component) error {
+	if err := c.private.Remove(name); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// evict releases mu around unlink. Keep the reservation charged until
+// unlink succeeds. A failed unlink stops admission to avoid leaking disk.
+func (c *CloneCache) evict(e *cloneEntry) error {
+	c.evicting = make(chan struct{})
+	c.lru.Remove(e.position)
+	delete(c.entries, e.key)
+	c.mu.Unlock()
+	err := c.remove(e.name)
+	c.mu.Lock()
+	close(c.evicting)
+	c.evicting = nil
+	if err != nil {
+		c.failure = err
+		return err
+	}
+	c.bytes -= e.key.digest.GetSizeBytes()
+	return nil
+}
+
+func (c *CloneCache) wait(ctx context.Context, done chan struct{}) error {
+	c.mu.Unlock()
+	defer c.mu.Lock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		return nil
+	}
+}
+
+// acquire returns a pinned entry, or nil to stream directly to the
+// workspace. A canceled leader never poisons other callers for that key.
+func (c *CloneCache) acquire(ctx context.Context, key cacheKey) (*cloneEntry, error) {
+	n := key.digest.GetSizeBytes()
+	if n > c.limits.MaxFileSize || n > c.limits.Bytes {
+		return nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if c.failure != nil {
+			return nil, c.failure
+		}
+		spec := isSpeculative(ctx)
+		if e := c.entries[key]; e != nil {
+			if e.loading != nil {
+				if err := c.wait(ctx, e.loading); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			e.users++
+			if !spec {
+				c.lru.MoveToFront(e.position)
+			}
+			return e, nil
+		}
+		if len(c.entries) < c.limits.Files && c.bytes <= c.limits.Bytes-n && c.evicting == nil {
+			break
+		}
+		// Speculation may use spare capacity but never displace a real hit.
+		if spec {
+			return nil, nil
+		}
+		if c.evicting != nil {
+			if err := c.wait(ctx, c.evicting); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		victim := c.lru.Back()
+		for victim != nil && victim.Value.(*cloneEntry).users != 0 {
+			victim = victim.Prev()
+		}
+		if victim == nil {
+			return nil, nil
+		} // All entries pinned or loading.
+		if err := c.evict(victim.Value.(*cloneEntry)); err != nil {
+			return nil, err
+		}
+	}
+	e := &cloneEntry{key: key, loading: make(chan struct{}), users: 1}
+	c.entries[key] = e
+	c.bytes += n
+	c.mu.Unlock()
+	e.name = path.MustNewComponent(rand.Text())
+	err := c.fetch(ctx, key, c.private, e.name)
+	var cleanupErr error
+	if err != nil {
+		cleanupErr = c.remove(e.name)
+	}
+	c.mu.Lock()
+	close(e.loading)
+	e.loading = nil
+	if err != nil {
+		delete(c.entries, key)
+		c.bytes -= n
+		if cleanupErr != nil {
+			c.failure = cleanupErr
+		}
+		return nil, errors.Join(err, cleanupErr)
+	}
+	if isSpeculative(ctx) {
+		e.position = c.lru.PushBack(e)
+	} else {
+		e.position = c.lru.PushFront(e)
+	}
+	return e, nil
 }
 
 func (c *CloneCache) GetFile(ctx context.Context, d digest.Digest, dst filesystem.Directory, name path.Component, executable bool) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if d == digest.BadDigest {
 		return errors.New("missing file digest")
 	}
-	if d.GetSizeBytes() > c.maxFileSize {
-		return c.base.GetFile(ctx, d, dst, name, executable)
-	}
-	key := cacheKey{d, executable}
-	e := &c.entries[maphash.Comparable(c.seed, key)%uint64(len(c.entries))]
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if e.key != key {
-		if e.key.digest != digest.BadDigest {
-			if err := c.private.Remove(e.name); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-			e.key = cacheKey{}
-		}
-		tmp := path.MustNewComponent(rand.Text())
-		if err := c.populate(ctx, d, tmp, executable); err != nil {
-			if removeErr := c.private.Remove(tmp); removeErr != nil && !os.IsNotExist(removeErr) {
-				return errors.Join(err, removeErr)
-			}
-			return err
-		}
-		// Publish only after the writer is closed and the bytes verified.
-		e.name = tmp
-		e.key = key
+	key := cacheKey{d, executable}
+	e, err := c.acquire(ctx, key)
+	if err != nil {
+		return err
 	}
+	if e == nil {
+		return c.fetch(ctx, key, dst, name)
+	}
+	defer func() { c.mu.Lock(); e.users--; c.mu.Unlock() }()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -93,35 +216,78 @@ func (c *CloneCache) GetFile(ctx context.Context, d digest.Digest, dst filesyste
 	return nil
 }
 
-func (c *CloneCache) populate(ctx context.Context, d digest.Digest, name path.Component, executable bool) (err error) {
-	if err := c.base.GetFile(ctx, d, c.private, name, executable); err != nil {
-		return err
+// Hash precisely the bytes accepted by the appender. This avoids reopening
+// and rereading every miss, including the 32 KiB io.Copy scratch allocation.
+type verifyingDirectory struct {
+	filesystem.Directory
+	name   path.Component
+	writer *verifyingAppender
+}
+
+func (d *verifyingDirectory) OpenAppend(name path.Component, mode filesystem.CreationMode) (filesystem.FileAppender, error) {
+	if name != d.name || d.writer.FileAppender != nil {
+		return nil, errors.New("unexpected CAS write")
 	}
-	info, err := c.private.Lstat(name)
+	w, err := d.Directory.OpenAppend(name, mode)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if info.Type() != filesystem.FileTypeRegularFile || info.IsExecutable() != executable {
-		return errors.New("unexpected CAS input type or mode")
+	d.writer.FileAppender = w
+	return d.writer, nil
+}
+
+type verifyingAppender struct {
+	filesystem.FileAppender
+	digest    *digest.Generator
+	remaining int64
+	closed    bool
+	err       error
+}
+
+func (w *verifyingAppender) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.remaining {
+		w.err = errors.New("oversized CAS file")
+		return 0, w.err
 	}
-	r, err := c.private.OpenRead(name)
+	n, err := w.FileAppender.Write(p)
+	w.digest.Write(p[:n])
+	w.remaining -= int64(n)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
-		return err
+		w.err = err
 	}
-	defer func() { err = errors.Join(err, r.Close()) }()
-	n, err := r.Len()
-	if err != nil {
-		return err
+	return n, err
+}
+
+func (w *verifyingAppender) Close() error {
+	w.closed = true
+	w.err = errors.Join(w.err, w.FileAppender.Close())
+	return w.err
+}
+
+func (c *CloneCache) fetch(ctx context.Context, key cacheKey, dir filesystem.Directory, name path.Component) error {
+	d := key.digest
+	n := d.GetSizeBytes()
+	w := &verifyingAppender{digest: d.GetDigestFunction().NewGenerator(n), remaining: n}
+	checked := &verifyingDirectory{Directory: dir, name: name, writer: w}
+	err := c.base.GetFile(ctx, d, checked, name, key.executable)
+	if !w.closed && w.FileAppender != nil {
+		return errors.Join(err, errors.New("CAS writer left open"), w.Close())
 	}
-	if n != d.GetSizeBytes() {
-		return fmt.Errorf("wrong size for CAS input %s", d)
+	if err != nil || w.err != nil {
+		return errors.Join(err, w.err)
 	}
-	g := d.GetDigestFunction().NewGenerator(n)
-	if _, err := io.Copy(g, io.NewSectionReader(r, 0, n)); err != nil {
-		return err
-	}
-	if g.Sum() != d {
+	if !w.closed || w.remaining != 0 || w.digest.Sum() != d {
 		return fmt.Errorf("digest mismatch for CAS input %s", d)
+	}
+	info, err := dir.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if info.Type() != filesystem.FileTypeRegularFile || info.IsExecutable() != key.executable {
+		return errors.New("unexpected CAS input type or mode")
 	}
 	return nil
 }

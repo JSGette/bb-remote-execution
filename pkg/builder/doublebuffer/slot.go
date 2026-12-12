@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/buildbarn/bb-storage/pkg/digest"
 )
@@ -64,7 +65,16 @@ type bank struct {
 	cleaning   chan error
 }
 
+type speculationKey struct{}
+
+// A matching assignment promotes remaining work to foreground priority.
+func isSpeculative(ctx context.Context) bool {
+	flag, _ := ctx.Value(speculationKey{}).(*atomic.Bool)
+	return flag != nil && flag.Load()
+}
+
 type pending struct {
+	spec   atomic.Bool
 	lease  Lease
 	hint   Hint
 	cancel context.CancelFunc
@@ -200,6 +210,8 @@ func (s *Slot) stage(i int, h Hint) {
 	ctx, cancel := context.WithCancel(h.Context)
 	h.Context = ctx
 	p := &pending{lease: s.lease(i), hint: h, cancel: cancel, done: make(chan error, 1)}
+	p.spec.Store(true)
+	ctx = context.WithValue(ctx, speculationKey{}, &p.spec)
 	s.staged = p
 	b := &s.banks[i]
 	cleaning := b.cleaning
@@ -234,7 +246,9 @@ func (s *Slot) resolve(ctx context.Context, root digest.Digest) (Lease, bool, er
 		return Lease{}, false, nil
 	}
 	match := root == p.hint.Root && !s.closed
-	if !match {
+	if match {
+		p.spec.Store(false)
+	} else {
 		p.cancel()
 	}
 	select {
