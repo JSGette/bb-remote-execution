@@ -355,3 +355,77 @@ func TestNativeRetryAfterMissingBlob(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// signalPrepared lets the test mutate A only after B has cloned the same
+// input. It runs outside the benchmark and never reads the slot's channels.
+type signalPrepared struct {
+	*NativeStorage
+	ready chan error
+}
+
+func (s signalPrepared) Prepare(ctx context.Context, l Lease, d digest.Digest) error {
+	err := s.NativeStorage.Prepare(ctx, l, d)
+	if l.Bank == 1 && l.Generation == 1 {
+		s.ready <- err
+	}
+	return err
+}
+
+func TestCloneIsolationAcrossBanksAndGenerations(t *testing.T) {
+	f := newFixture()
+	d := f.tree(1, 64, 42)
+	cacheDir := openDirectory(t, t.TempDir())
+	if runtime.GOOS != "darwin" {
+		cacheDir = copyDirectory{cacheDir}
+	}
+	cache, err := NewCloneCache(f, cacheDir, 1, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage, err := NewNativeStorage(t.TempDir(), f, cache, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan error, 1)
+	slot := New(signalPrepared{storage, ready})
+	defer func() {
+		if err := errors.Join(slot.Close(), storage.Close()); err != nil {
+			t.Error(err)
+		}
+	}()
+	for i := 0; i < 3; i++ {
+		a := action(d)
+		var hint *Hint
+		if i == 0 {
+			hint = &Hint{Root: d, Context: t.Context()}
+		}
+		a.Run = func(_ context.Context, l Lease) (Completion, error) {
+			if l.Bank != i%2 || l.Generation != uint64(i/2+1) {
+				t.Fatalf("unexpected lease for turn %d: %+v", i, l)
+			}
+			name := filepath.Join(storage.InputPath(l), "header-0000.h")
+			data, err := os.ReadFile(name)
+			if err != nil || len(data) != 64 || binary.BigEndian.Uint64(data) != 42 {
+				t.Fatalf("turn %d inherited a modified input: %x, %v", i, data, err)
+			}
+			if i == 0 {
+				if err := <-ready; err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(name, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(name, []byte("changed in A"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return Completion{Lease: l, Verified: true}, nil
+		}
+		if _, err := slot.Execute(t.Context(), a, hint); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.gets.Load() != 1 {
+		t.Fatalf("expected all three inputs from one cache fill, got %d", f.gets.Load())
+	}
+}
