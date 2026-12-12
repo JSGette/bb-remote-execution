@@ -13,6 +13,7 @@ go_library(
     visibility = ["//visibility:private"],
     deps = [
         "//pkg/builder",
+        "//pkg/builder/doublebuffer",
         "//pkg/cas",
         "//pkg/cleaner",
         "//pkg/clock",

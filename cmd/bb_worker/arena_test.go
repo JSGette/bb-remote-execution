@@ -56,7 +56,7 @@ func TestArenaExecutor(t *testing.T) {
 			require.NoError(t, f.Close())
 		}
 	}}
-	executor, err := newArenaExecutor(base, group, t.TempDir(), 1, 4096)
+	executor, err := newArenaExecutor(base, group, t.TempDir(), 1, 4096, 0)
 	require.NoError(t, err)
 	execute := func(ctx context.Context) codes.Code {
 		return status.FromProto(executor.Execute(ctx, pool.EmptyFilePool, nil, digest.Function{}, &remoteworker.DesiredState_Executing{}, nil).Status).Code()
@@ -73,5 +73,35 @@ func TestArenaExecutor(t *testing.T) {
 	require.ErrorIs(t, err, arena.ErrStale)
 	require.Equal(t, codes.OK, execute(t.Context()))
 	require.Equal(t, 3, runs)
+	require.NoError(t, group.shutdown(canceled, nil, nil))
+}
+
+func TestSingleBankWaitsBeforeNextExecution(t *testing.T) {
+	group := &testGroup{}
+	var late io.Closer
+	calls := 0
+	base := testExecutor{run: func(fp pool.FilePool) {
+		calls++
+		f, err := fp.NewFile(pool.ZeroHoleSource, 0)
+		require.NoError(t, err)
+		if calls == 1 {
+			late = f
+		} else {
+			require.NoError(t, f.Close())
+		}
+	}}
+	be, err := newArenaExecutor(base, group, t.TempDir(), 1, 4096, 1)
+	require.NoError(t, err)
+	run := func(ctx context.Context) codes.Code {
+		return status.FromProto(be.Execute(ctx, pool.EmptyFilePool, nil, digest.Function{}, &remoteworker.DesiredState_Executing{}, nil).Status).Code()
+	}
+	require.Equal(t, codes.OK, run(t.Context()))
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Equal(t, codes.Unavailable, run(canceled))
+	require.Equal(t, 1, calls)
+	require.NoError(t, late.Close())
+	require.Equal(t, codes.OK, run(t.Context()))
+	require.Equal(t, 2, calls)
 	require.NoError(t, group.shutdown(canceled, nil, nil))
 }

@@ -1,9 +1,12 @@
 load("@com_github_buildbarn_bb_storage//tools:container.bzl", "container_push_official", "multiarch_go_image")
-load("@rules_go//go:def.bzl", "go_binary", "go_library")
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 go_library(
     name = "bb_runner_lib",
-    srcs = ["main.go"],
+    srcs = [
+        "bubblewrap.go",
+        "main.go",
+    ],
     importpath = "github.com/buildbarn/bb-remote-execution/cmd/bb_runner",
     visibility = ["//visibility:private"],
     deps = [
@@ -42,4 +45,14 @@ container_push_official(
     name = "bb_runner_bare_container_push",
     component = "bb-runner-bare",
     image = ":bb_runner_bare_container",
+)
+
+go_test(
+    name = "bb_runner_test",
+    srcs = ["bubblewrap_test.go"],
+    embed = [":bb_runner_lib"],
+    deps = [
+        "//pkg/proto/runner",
+        "//pkg/runner",
+    ],
 )

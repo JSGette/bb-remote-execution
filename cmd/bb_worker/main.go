@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-remote-execution/pkg/builder"
+	"github.com/buildbarn/bb-remote-execution/pkg/builder/doublebuffer"
 	re_cas "github.com/buildbarn/bb-remote-execution/pkg/cas"
 	"github.com/buildbarn/bb-remote-execution/pkg/cleaner"
 	re_clock "github.com/buildbarn/bb-remote-execution/pkg/clock"
@@ -195,6 +197,7 @@ func main() {
 			var handleAllocator virtual.StatefulHandleAllocator
 			var characterDeviceFactory virtual.CharacterDeviceFactory
 			var naiveBuildDirectory filesystem.DirectoryCloser
+			privateWorkspaces := false
 			var fileFetcher re_cas.FileFetcher
 			var buildDirectoryCleaner cleaner.Cleaner
 			uploadBatchSize := blobstore.RecommendedFindMissingDigestsCount
@@ -290,31 +293,63 @@ func main() {
 				}
 				buildDirectoryCleaner = cleaner.NewDirectoryCleaner(naiveBuildDirectory, nativeConfiguration.BuildDirectoryPath)
 
-				// Create a cache directory that holds input
-				// files that can be hardlinked into build
-				// directory.
-				//
-				// TODO: Have a single process-wide hardlinking
-				// cache even if multiple build directories are
-				// used. This increases cache hit rate.
+				// A private cache must not be visible inside action mounts.
+				privateWorkspaces = nativeConfiguration.ExperimentalPrivateWorkspaces
 				cacheDirectory, err := filesystem.NewLocalDirectory(path.LocalFormat.NewParser(nativeConfiguration.CacheDirectoryPath))
 				if err != nil {
 					return util.StatusWrapf(err, "Failed to open cache directory %#v", nativeConfiguration.CacheDirectoryPath)
 				}
-				if err := cacheDirectory.RemoveAllChildren(); err != nil {
-					return util.StatusWrapf(err, "Failed to clear cache directory %#v", nativeConfiguration.CacheDirectoryPath)
+				if privateWorkspaces {
+					// Persistent bank parents must never be removed by the
+					// idle cleaner or adopted from a crashed worker.
+					for _, dir := range []filesystem.Directory{naiveBuildDirectory, cacheDirectory} {
+						entries, err := dir.ReadDir()
+						if err != nil {
+							return util.StatusWrap(err, "Failed to inspect private directory")
+						}
+						if len(entries) != 0 {
+							return status.Error(codes.FailedPrecondition, "Private workspaces require fresh empty build and cache directories")
+						}
+					}
+					buildInfo, err := os.Stat(nativeConfiguration.BuildDirectoryPath)
+					if err != nil {
+						return util.StatusWrap(err, "Failed to stat private build directory")
+					}
+					cacheInfo, err := os.Stat(nativeConfiguration.CacheDirectoryPath)
+					if err != nil {
+						return util.StatusWrap(err, "Failed to stat private cache directory")
+					}
+					if os.SameFile(buildInfo, cacheInfo) {
+						return status.Error(codes.InvalidArgument, "Separate private build and cache paths required")
+					}
+					newCache := doublebuffer.NewCopyCache
+					if runtime.GOOS == "darwin" {
+						newCache = doublebuffer.NewBoundedCloneCache
+					}
+					fileFetcher, err = newCache(re_cas.NewCASFileFetcher(casInfo.ReadInfo), cacheDirectory, doublebuffer.CacheLimits{
+						Files:       int(nativeConfiguration.MaximumCacheFileCount),
+						Bytes:       nativeConfiguration.MaximumCacheSizeBytes,
+						MaxFileSize: nativeConfiguration.MaximumCacheSizeBytes,
+					})
+					if err != nil {
+						return util.StatusWrap(err, "Failed to configure private input cache")
+					}
+				} else {
+					if err := cacheDirectory.RemoveAllChildren(); err != nil {
+						return util.StatusWrapf(err, "Failed to clear cache directory %#v", nativeConfiguration.CacheDirectoryPath)
+					}
+					evictionSet, err := eviction.NewSetFromConfiguration[string](nativeConfiguration.CacheReplacementPolicy)
+					if err != nil {
+						return util.StatusWrap(err, "Failed to create eviction set for cache directory")
+					}
+					fileFetcher = re_cas.NewHardlinkingFileFetcher(
+						re_cas.NewCASFileFetcher(casInfo.ReadInfo),
+						cacheDirectory,
+						int(nativeConfiguration.MaximumCacheFileCount),
+						nativeConfiguration.MaximumCacheSizeBytes,
+						eviction.NewMetricsSet(evictionSet, "HardlinkingFileFetcher"),
+					)
 				}
-				evictionSet, err := eviction.NewSetFromConfiguration[string](nativeConfiguration.CacheReplacementPolicy)
-				if err != nil {
-					return util.StatusWrap(err, "Failed to create eviction set for cache directory")
-				}
-				fileFetcher = re_cas.NewHardlinkingFileFetcher(
-					re_cas.NewCASFileFetcher(casInfo.ReadInfo),
-					cacheDirectory,
-					int(nativeConfiguration.MaximumCacheFileCount),
-					nativeConfiguration.MaximumCacheSizeBytes,
-					eviction.NewMetricsSet(evictionSet, "HardlinkingFileFetcher"),
-				)
 
 				// Using a native file system requires us to
 				// hold on to file descriptors while uploading
@@ -446,24 +481,37 @@ func main() {
 						)
 					}
 
-					// Create a per-action subdirectory in
-					// the build directory named after the
-					// action digest or numbered
-					// sequentially, so that multiple
-					// actions may be run concurrently.
-					//
-					// Also clean the build directory every
-					// time when going from fully idle to
-					// executing one action.
-					buildDirectoryCreator := builder.NewSharedBuildDirectoryCreator(
-						builder.NewCleanBuildDirectoryCreator(
-							builder.NewRootBuildDirectoryCreator(buildDirectory),
-							buildDirectoryIdleInvoker,
-						),
-						&sharedBuildDirectoryNextParallelActionID,
-						buildDirectoryConfiguration.ForceUnstableBuildDirectoryNames,
-					)
-
+					var buildDirectoryCreator builder.BuildDirectoryCreator
+					var workspaces *doublebuffer.WorkerDirectories
+					if privateWorkspaces {
+						workspaces, err = doublebuffer.NewWorkerDirectories(buildDirectory)
+						if err != nil {
+							return util.StatusWrap(err, "Failed to create private workspaces")
+						}
+						dependenciesGroup.Go(func(ctx context.Context, _, _ program.Group) error {
+							<-ctx.Done()
+							return workspaces.Close()
+						})
+						buildDirectoryCreator = workspaces
+					} else {
+						// Create a per-action subdirectory in
+						// the build directory named after the
+						// action digest or numbered
+						// sequentially, so that multiple
+						// actions may be run concurrently.
+						//
+						// Also clean the build directory every
+						// time when going from fully idle to
+						// executing one action.
+						buildDirectoryCreator = builder.NewSharedBuildDirectoryCreator(
+							builder.NewCleanBuildDirectoryCreator(
+								builder.NewRootBuildDirectoryCreator(buildDirectory),
+								buildDirectoryIdleInvoker,
+							),
+							&sharedBuildDirectoryNextParallelActionID,
+							buildDirectoryConfiguration.ForceUnstableBuildDirectoryNames,
+						)
+					}
 					workerID := map[string]string{}
 					if runnerConfiguration.Concurrency > 1 {
 						workerID["thread"] = fmt.Sprintf("%0*d", concurrencyLength, threadID)
@@ -516,9 +564,15 @@ func main() {
 						),
 					)
 
+					if workspaces != nil {
+						buildExecutor = workspaces.Wrap(buildExecutor)
+					}
 					threadPool := pool.NewQuotaEnforcingFilePool(filePool,
 						runnerConfiguration.MaximumFilePoolFileCount,
 						runnerConfiguration.MaximumFilePoolSizeBytes)
+					if runnerConfiguration.ExperimentalSectorBankCount != 0 && runnerConfiguration.ExperimentalSectorArenaDirectory == "" {
+						return status.Error(codes.InvalidArgument, "Sector bank count requires a sector arena directory")
+					}
 					if directory := runnerConfiguration.ExperimentalSectorArenaDirectory; directory != "" {
 						if virtualBuildDirectory == nil {
 							return status.Error(codes.InvalidArgument, "Sector arenas require a virtual build directory")
@@ -526,7 +580,7 @@ func main() {
 						// Install outside file statistics and the uploader flush,
 						// but before publishing the response to the action cache.
 						buildExecutor, err = newArenaExecutor(buildExecutor, dependenciesGroup, directory,
-							runnerConfiguration.MaximumFilePoolFileCount, runnerConfiguration.MaximumFilePoolSizeBytes)
+							runnerConfiguration.MaximumFilePoolFileCount, runnerConfiguration.MaximumFilePoolSizeBytes, runnerConfiguration.ExperimentalSectorBankCount)
 						if err != nil {
 							return util.StatusWrap(err, "Failed to create sector arena")
 						}

@@ -71,6 +71,20 @@ func main() {
 			configuration.SetTmpdirEnvironmentVariable,
 		)
 
+		if configuration.ExperimentalLinuxBubblewrap {
+			if runtime.GOOS != "linux" || configuration.ChrootIntoInputRoot ||
+				configuration.SetTmpdirEnvironmentVariable || configuration.TemporaryDirectoryInstaller != nil || len(configuration.SymlinkTemporaryDirectories) != 0 {
+				return status.Error(codes.InvalidArgument, "Bubblewrap requires Linux without chroot or temporary directory overrides")
+			}
+			if _, err := os.Stat("/usr/bin/bwrap"); err != nil {
+				return util.StatusWrap(err, "Missing /usr/bin/bwrap")
+			}
+			r, err = newBubblewrapRunner(r, configuration.BuildDirectoryPath)
+			if err != nil {
+				return err
+			}
+		}
+
 		// Let bb_runner replace temporary directories with symbolic
 		// links pointing to the temporary directory set up by
 		// bb_worker.

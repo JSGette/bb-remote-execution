@@ -197,3 +197,28 @@ func BenchmarkGeneration(b *testing.B) {
 		})
 	}
 }
+
+func TestOneBank(t *testing.T) {
+	dir := t.TempDir()
+	for _, count := range []int{-1, 0, 3} {
+		_, err := New(dir, count, 4, 4096)
+		require.Error(t, err)
+	}
+	banks, err := New(dir, 1, 4, 4096)
+	require.NoError(t, err)
+	info, err := banks.device.Stat()
+	require.NoError(t, err)
+	require.Equal(t, int64(4*4096), info.Size())
+	_, err = banks.Begin(1)
+	require.Error(t, err)
+	for range 4 {
+		g, err := banks.Begin(0)
+		require.NoError(t, err)
+		start, n, err := g.bank.cursor.AllocateContiguous(4)
+		require.NoError(t, err)
+		require.Equal(t, uint32(1), start)
+		require.Equal(t, 4, n)
+		require.NoError(t, g.Reset(t.Context()))
+	}
+	require.NoError(t, banks.Close())
+}

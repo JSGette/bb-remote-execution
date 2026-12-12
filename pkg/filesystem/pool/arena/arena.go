@@ -1,5 +1,5 @@
-// Package arena provides two bounded, generation-scoped pools for scratch
-// files. A pair owns a private temporary file, never a mounted filesystem.
+// Package arena provides bounded, generation-scoped pools for scratch
+// files. Each pool uses a private temporary file and requires no mount.
 package arena
 
 import (
@@ -59,16 +59,26 @@ type bank struct {
 	closed   bool
 }
 
-// Pair partitions a single file into two disjoint ranges. Keep it alive
+// Banks partitions a single file into one or two disjoint ranges. Keep it alive
 // for the lifetime of a slot. The backing descriptor is never exported.
-type Pair struct {
+type Banks struct {
 	device *os.File
-	banks  [2]bank
+	banks  []bank
 }
 
-// NewPair creates a sparse, owner-only file and immediately unlinks it.
+// Pair preserves the original two-bank API.
+type Pair = Banks
+
+func NewPair(parent string, sectorsPerBank uint32, sectorSize int) (*Banks, error) {
+	return New(parent, 2, sectorsPerBank, sectorSize)
+}
+
+// New creates a sparse, owner-only file and immediately unlinks it.
 // Sizing is a logical limit, not a reservation of physical disk space.
-func NewPair(parent string, sectorsPerBank uint32, sectorSize int) (*Pair, error) {
+func New(parent string, count int, sectorsPerBank uint32, sectorSize int) (*Banks, error) {
+	if count != 1 && count != 2 {
+		return nil, errors.New("expected one or two banks")
+	}
 	if sectorsPerBank == 0 || sectorsPerBank > math.MaxUint32/2 || sectorSize < 512 || sectorSize > 1<<20 || sectorSize&(sectorSize-1) != 0 {
 		return nil, errors.New("invalid sector geometry")
 	}
@@ -80,10 +90,10 @@ func NewPair(parent string, sectorsPerBank uint32, sectorSize int) (*Pair, error
 	if err := os.Remove(f.Name()); err != nil {
 		return nil, errors.Join(err, f.Close())
 	}
-	if err := f.Truncate(2 * size); err != nil {
+	if err := f.Truncate(int64(count) * size); err != nil {
 		return nil, errors.Join(err, f.Close())
 	}
-	p := &Pair{device: f}
+	p := &Banks{device: f, banks: make([]bank, count)}
 	for i := range p.banks {
 		b := &p.banks[i]
 		b.cursor.base = uint32(i) * sectorsPerBank
@@ -96,7 +106,7 @@ func NewPair(parent string, sectorsPerBank uint32, sectorSize int) (*Pair, error
 
 // Begin returns a new capability for a single bank. The pointer identity
 // distinguishes attempts, including stale resets after the bank is reused.
-func (p *Pair) Begin(index int) (*Generation, error) {
+func (p *Banks) Begin(index int) (*Generation, error) {
 	if index < 0 || index >= len(p.banks) {
 		return nil, errors.New("invalid bank index")
 	}
@@ -115,7 +125,7 @@ func (p *Pair) Begin(index int) (*Generation, error) {
 }
 
 // Close refuses to invalidate any active generation.
-func (p *Pair) Close() error {
+func (p *Banks) Close() error {
 	for i := range p.banks {
 		b := &p.banks[i]
 		b.mu.Lock()

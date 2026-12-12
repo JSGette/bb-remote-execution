@@ -24,23 +24,29 @@ import (
 // FUSE release on one bank may finish while the other bank is in use.
 type arenaExecutor struct {
 	builder.BuildExecutor
-	pair               *arena.Pair
+	banks              *arena.Banks
 	maxFiles, maxBytes uint64
 	mu                 sync.Mutex // Serialize shutdown with any outstanding Execute call.
 	next               int
-	pending            [2]*arena.Generation
+	pending            []*arena.Generation
 }
 
-func newArenaExecutor(base builder.BuildExecutor, group program.Group, directory string, files, size uint64) (builder.BuildExecutor, error) {
+func newArenaExecutor(base builder.BuildExecutor, group program.Group, directory string, files, size uint64, count uint32) (builder.BuildExecutor, error) {
 	const sectorSize = 4096
 	if size == 0 || size > (math.MaxUint32/2)*sectorSize {
 		return nil, status.Error(codes.InvalidArgument, "Invalid sector arena size")
 	}
-	pair, err := arena.NewPair(directory, uint32((size+sectorSize-1)/sectorSize), sectorSize)
+	if count == 0 {
+		count = 2
+	}
+	if count > 2 {
+		return nil, status.Error(codes.InvalidArgument, "Expected one or two sector banks")
+	}
+	banks, err := arena.New(directory, int(count), uint32((size+sectorSize-1)/sectorSize), sectorSize)
 	if err != nil {
 		return nil, err
 	}
-	be := &arenaExecutor{BuildExecutor: base, pair: pair, maxFiles: files, maxBytes: size}
+	be := &arenaExecutor{BuildExecutor: base, banks: banks, pending: make([]*arena.Generation, count), maxFiles: files, maxBytes: size}
 	group.Go(func(ctx context.Context, _, _ program.Group) error {
 		<-ctx.Done()
 		be.mu.Lock()
@@ -50,7 +56,7 @@ func newArenaExecutor(base builder.BuildExecutor, group program.Group, directory
 				log.Printf("Sector arena shutdown: %v", err)
 			}
 		}
-		return pair.Close()
+		return banks.Close()
 	})
 	return be, nil
 }
@@ -86,13 +92,13 @@ func (be *arenaExecutor) Execute(ctx context.Context, _ pool.FilePool, monitor a
 		response.Status = status.Convert(err).Proto()
 		return response
 	}
-	g, err := be.pair.Begin(i)
+	g, err := be.banks.Begin(i)
 	if err != nil {
 		response := builder.NewDefaultExecuteResponse(request)
 		response.Status = status.Newf(codes.Internal, "Cannot open sector bank: %v", err).Proto()
 		return response
 	}
-	be.next ^= 1
+	be.next = (i + 1) % len(be.pending)
 	fp := pool.NewQuotaEnforcingFilePool(pool.NewMetricsFilePool(g), be.maxFiles, be.maxBytes)
 	response := be.BuildExecutor.Execute(ctx, fp, monitor, fn, request, updates)
 	ready, used, err := g.Seal()

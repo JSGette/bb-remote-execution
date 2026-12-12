@@ -38,6 +38,11 @@ message ApplicationConfiguration {
   // feature is used by the BuildStream build system.
   bool chroot_into_input_root = 7;
 
+  // Linux benchmark only. Launch each action via /usr/bin/bwrap with
+  // its input root at /work, private /tmp, and a read-only /usr.
+  // Requires the standard worker layout and a trusted worker endpoint.
+  bool experimental_linux_bubblewrap = 15;
+
   // Kill processes that are left behind by build actions that are
   // running in the background.
   //

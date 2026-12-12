@@ -279,14 +279,15 @@ func (*BuildDirectoryConfiguration_Native) isBuildDirectoryConfiguration_Backend
 func (*BuildDirectoryConfiguration_Virtual) isBuildDirectoryConfiguration_Backend() {}
 
 type NativeBuildDirectoryConfiguration struct {
-	state                  protoimpl.MessageState          `protogen:"open.v1"`
-	BuildDirectoryPath     string                          `protobuf:"bytes,1,opt,name=build_directory_path,json=buildDirectoryPath,proto3" json:"build_directory_path,omitempty"`
-	CacheDirectoryPath     string                          `protobuf:"bytes,2,opt,name=cache_directory_path,json=cacheDirectoryPath,proto3" json:"cache_directory_path,omitempty"`
-	MaximumCacheFileCount  uint64                          `protobuf:"varint,3,opt,name=maximum_cache_file_count,json=maximumCacheFileCount,proto3" json:"maximum_cache_file_count,omitempty"`
-	MaximumCacheSizeBytes  int64                           `protobuf:"varint,4,opt,name=maximum_cache_size_bytes,json=maximumCacheSizeBytes,proto3" json:"maximum_cache_size_bytes,omitempty"`
-	CacheReplacementPolicy eviction.CacheReplacementPolicy `protobuf:"varint,5,opt,name=cache_replacement_policy,json=cacheReplacementPolicy,proto3,enum=buildbarn.configuration.eviction.CacheReplacementPolicy" json:"cache_replacement_policy,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	state                         protoimpl.MessageState          `protogen:"open.v1"`
+	BuildDirectoryPath            string                          `protobuf:"bytes,1,opt,name=build_directory_path,json=buildDirectoryPath,proto3" json:"build_directory_path,omitempty"`
+	CacheDirectoryPath            string                          `protobuf:"bytes,2,opt,name=cache_directory_path,json=cacheDirectoryPath,proto3" json:"cache_directory_path,omitempty"`
+	MaximumCacheFileCount         uint64                          `protobuf:"varint,3,opt,name=maximum_cache_file_count,json=maximumCacheFileCount,proto3" json:"maximum_cache_file_count,omitempty"`
+	MaximumCacheSizeBytes         int64                           `protobuf:"varint,4,opt,name=maximum_cache_size_bytes,json=maximumCacheSizeBytes,proto3" json:"maximum_cache_size_bytes,omitempty"`
+	CacheReplacementPolicy        eviction.CacheReplacementPolicy `protobuf:"varint,5,opt,name=cache_replacement_policy,json=cacheReplacementPolicy,proto3,enum=buildbarn.configuration.eviction.CacheReplacementPolicy" json:"cache_replacement_policy,omitempty"`
+	ExperimentalPrivateWorkspaces bool                            `protobuf:"varint,6,opt,name=experimental_private_workspaces,json=experimentalPrivateWorkspaces,proto3" json:"experimental_private_workspaces,omitempty"`
+	unknownFields                 protoimpl.UnknownFields
+	sizeCache                     protoimpl.SizeCache
 }
 
 func (x *NativeBuildDirectoryConfiguration) Reset() {
@@ -352,6 +353,13 @@ func (x *NativeBuildDirectoryConfiguration) GetCacheReplacementPolicy() eviction
 		return x.CacheReplacementPolicy
 	}
 	return eviction.CacheReplacementPolicy(0)
+}
+
+func (x *NativeBuildDirectoryConfiguration) GetExperimentalPrivateWorkspaces() bool {
+	if x != nil {
+		return x.ExperimentalPrivateWorkspaces
+	}
+	return false
 }
 
 type VirtualBuildDirectoryConfiguration struct {
@@ -448,6 +456,7 @@ type RunnerConfiguration struct {
 	MaximumFilePoolFileCount                     uint64                                                  `protobuf:"varint,6,opt,name=maximum_file_pool_file_count,json=maximumFilePoolFileCount,proto3" json:"maximum_file_pool_file_count,omitempty"`
 	MaximumFilePoolSizeBytes                     uint64                                                  `protobuf:"varint,7,opt,name=maximum_file_pool_size_bytes,json=maximumFilePoolSizeBytes,proto3" json:"maximum_file_pool_size_bytes,omitempty"`
 	ExperimentalSectorArenaDirectory             string                                                  `protobuf:"bytes,17,opt,name=experimental_sector_arena_directory,json=experimentalSectorArenaDirectory,proto3" json:"experimental_sector_arena_directory,omitempty"`
+	ExperimentalSectorBankCount                  uint32                                                  `protobuf:"varint,18,opt,name=experimental_sector_bank_count,json=experimentalSectorBankCount,proto3" json:"experimental_sector_bank_count,omitempty"`
 	WorkerId                                     map[string]string                                       `protobuf:"bytes,8,rep,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	InputRootCharacterDeviceNodes                []string                                                `protobuf:"bytes,9,rep,name=input_root_character_device_nodes,json=inputRootCharacterDeviceNodes,proto3" json:"input_root_character_device_nodes,omitempty"`
 	CostsPerSecond                               map[string]*resourceusage.MonetaryResourceUsage_Expense `protobuf:"bytes,10,rep,name=costs_per_second,json=costsPerSecond,proto3" json:"costs_per_second,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
@@ -543,6 +552,13 @@ func (x *RunnerConfiguration) GetExperimentalSectorArenaDirectory() string {
 		return x.ExperimentalSectorArenaDirectory
 	}
 	return ""
+}
+
+func (x *RunnerConfiguration) GetExperimentalSectorBankCount() uint32 {
+	if x != nil {
+		return x.ExperimentalSectorBankCount
+	}
+	return 0
 }
 
 func (x *RunnerConfiguration) GetWorkerId() map[string]string {
@@ -809,20 +825,21 @@ const file_github_com_buildbarn_bb_remote_execution_pkg_proto_configuration_bb_w
 	"\avirtual\x18\x02 \x01(\v2E.buildbarn.configuration.bb_worker.VirtualBuildDirectoryConfigurationH\x00R\avirtual\x12P\n" +
 	"\arunners\x18\x03 \x03(\v26.buildbarn.configuration.bb_worker.RunnerConfigurationR\arunners\x12N\n" +
 	"$force_unstable_build_directory_names\x18\x04 \x01(\bR forceUnstableBuildDirectoryNamesB\t\n" +
-	"\abackend\"\xed\x02\n" +
+	"\abackend\"\xb5\x03\n" +
 	"!NativeBuildDirectoryConfiguration\x120\n" +
 	"\x14build_directory_path\x18\x01 \x01(\tR\x12buildDirectoryPath\x120\n" +
 	"\x14cache_directory_path\x18\x02 \x01(\tR\x12cacheDirectoryPath\x127\n" +
 	"\x18maximum_cache_file_count\x18\x03 \x01(\x04R\x15maximumCacheFileCount\x127\n" +
 	"\x18maximum_cache_size_bytes\x18\x04 \x01(\x03R\x15maximumCacheSizeBytes\x12r\n" +
-	"\x18cache_replacement_policy\x18\x05 \x01(\x0e28.buildbarn.configuration.eviction.CacheReplacementPolicyR\x16cacheReplacementPolicy\"\xec\x03\n" +
+	"\x18cache_replacement_policy\x18\x05 \x01(\x0e28.buildbarn.configuration.eviction.CacheReplacementPolicyR\x16cacheReplacementPolicy\x12F\n" +
+	"\x1fexperimental_private_workspaces\x18\x06 \x01(\bR\x1dexperimentalPrivateWorkspaces\"\xec\x03\n" +
 	"\"VirtualBuildDirectoryConfiguration\x12T\n" +
 	"\x05mount\x18\x01 \x01(\v2>.buildbarn.configuration.filesystem.virtual.MountConfigurationR\x05mount\x12n\n" +
 	"&maximum_execution_timeout_compensation\x18\x02 \x01(\v2\x19.google.protobuf.DurationR#maximumExecutionTimeoutCompensation\x12<\n" +
 	"\x1ashuffle_directory_listings\x18\x03 \x01(\bR\x18shuffleDirectoryListings\x120\n" +
 	"\x14hidden_files_pattern\x18\x04 \x01(\tR\x12hiddenFilesPattern\x12e\n" +
 	"\"maximum_writable_file_upload_delay\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\x1emaximumWritableFileUploadDelay\x12)\n" +
-	"\x10case_insensitive\x18\x06 \x01(\bR\x0fcaseInsensitive\"\x93\v\n" +
+	"\x10case_insensitive\x18\x06 \x01(\bR\x0fcaseInsensitive\"\xd8\v\n" +
 	"\x13RunnerConfiguration\x12M\n" +
 	"\bendpoint\x18\x01 \x01(\v21.buildbarn.configuration.grpc.ClientConfigurationR\bendpoint\x12 \n" +
 	"\vconcurrency\x18\x02 \x01(\x04R\vconcurrency\x120\n" +
@@ -832,7 +849,8 @@ const file_github_com_buildbarn_bb_remote_execution_pkg_proto_configuration_bb_w
 	"size_class\x18\f \x01(\rR\tsizeClass\x12>\n" +
 	"\x1cmaximum_file_pool_file_count\x18\x06 \x01(\x04R\x18maximumFilePoolFileCount\x12>\n" +
 	"\x1cmaximum_file_pool_size_bytes\x18\a \x01(\x04R\x18maximumFilePoolSizeBytes\x12M\n" +
-	"#experimental_sector_arena_directory\x18\x11 \x01(\tR experimentalSectorArenaDirectory\x12a\n" +
+	"#experimental_sector_arena_directory\x18\x11 \x01(\tR experimentalSectorArenaDirectory\x12C\n" +
+	"\x1eexperimental_sector_bank_count\x18\x12 \x01(\rR\x1bexperimentalSectorBankCount\x12a\n" +
 	"\tworker_id\x18\b \x03(\v2D.buildbarn.configuration.bb_worker.RunnerConfiguration.WorkerIdEntryR\bworkerId\x12H\n" +
 	"!input_root_character_device_nodes\x18\t \x03(\tR\x1dinputRootCharacterDeviceNodes\x12t\n" +
 	"\x10costs_per_second\x18\n" +

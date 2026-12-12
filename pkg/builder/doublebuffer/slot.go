@@ -115,9 +115,13 @@ func (s *Slot) quarantine(err error) error {
 }
 
 func (s *Slot) retire(l Lease) {
+	s.retireWith(l, func() error { return s.storage.Clean(l) })
+}
+
+func (s *Slot) retireWith(l Lease, clean func() error) {
 	done := make(chan error, 1)
 	s.banks[l.Bank].cleaning = done
-	go func() { done <- s.storage.Clean(l) }()
+	go func() { done <- clean() }()
 }
 
 func (s *Slot) cleaned(i int, err error) error {

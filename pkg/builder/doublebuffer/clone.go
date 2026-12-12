@@ -38,12 +38,14 @@ type CacheLimits struct {
 }
 
 // CloneCache is a private LRU for one trust domain. Its directory must be
-// fresh, worker-only and on the same APFS volume as the workspaces. Only
-// metadata is protected by mu. No filesystem or CAS call holds the lock.
+// fresh and worker-only. Cloning also requires the same APFS volume as
+// the workspaces. Only metadata is protected by mu. No filesystem or CAS
+// call holds the lock.
 type CloneCache struct {
-	base    cas.FileFetcher
-	private filesystem.Directory
-	limits  CacheLimits
+	base       cas.FileFetcher
+	private    filesystem.Directory
+	limits     CacheLimits
+	copyInputs bool
 
 	mu       sync.Mutex
 	entries  map[cacheKey]*cloneEntry
@@ -69,6 +71,50 @@ func NewBoundedCloneCache(base cas.FileFetcher, private filesystem.Directory, li
 		return nil, errors.New("invalid clone cache configuration")
 	}
 	return &CloneCache{base: base, private: private, limits: limits, entries: make(map[cacheKey]*cloneEntry)}, nil
+}
+
+// NewCopyCache uses the same verified immutable cache on hosts without
+// APFS clonefile. Never fall back to a hardlink into an action.
+func NewCopyCache(base cas.FileFetcher, private filesystem.Directory, limits CacheLimits) (*CloneCache, error) {
+	c, err := NewBoundedCloneCache(base, private, limits)
+	if err != nil {
+		return nil, err
+	}
+	c.copyInputs = true
+	return c, nil
+}
+
+var copyBuffers = sync.Pool{New: func() any { return new([64 * 1024]byte) }}
+
+func (c *CloneCache) copyInput(e *cloneEntry, dst filesystem.Directory, name path.Component) (err error) {
+	src, err := c.private.OpenRead(e.name)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, src.Close()) }()
+	mode := os.FileMode(0444)
+	if e.key.executable {
+		mode = 0555
+	}
+	out, err := dst.OpenAppend(name, filesystem.CreateExcl(mode))
+	if err != nil {
+		return err
+	}
+	size := e.key.digest.GetSizeBytes()
+	buf := copyBuffers.Get().(*[64 * 1024]byte)
+	n, err := io.CopyBuffer(out, io.NewSectionReader(src, 0, size), buf[:])
+	copyBuffers.Put(buf)
+	if err == nil && n != size {
+		err = io.ErrUnexpectedEOF
+	}
+	if err = errors.Join(err, out.Close()); err == nil {
+		t := filesystem.DeterministicFileModificationTimestamp
+		err = dst.Chtimes(name, t, t)
+	}
+	if err != nil {
+		return errors.Join(err, dst.Remove(name))
+	}
+	return nil
 }
 
 func (c *CloneCache) remove(name path.Component) error {
@@ -209,6 +255,9 @@ func (c *CloneCache) GetFile(ctx context.Context, d digest.Digest, dst filesyste
 	defer func() { c.mu.Lock(); e.users--; c.mu.Unlock() }()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if c.copyInputs {
+		return c.copyInput(e, dst, name)
 	}
 	if err := c.private.Clonefile(e.name, dst, name); err != nil {
 		return fmt.Errorf("clone CAS input %s: %w", d, err)

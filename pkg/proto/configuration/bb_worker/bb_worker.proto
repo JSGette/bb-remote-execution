@@ -249,6 +249,12 @@ message NativeBuildDirectoryConfiguration {
   // LEAST_RECENTLY_USED can, assuming the cache size is sufficient.
   buildbarn.configuration.eviction.CacheReplacementPolicy
       cache_replacement_policy = 5;
+
+  // Use two private workspaces per thread and retire them after upload.
+  // Cache verified inputs privately and clone (Darwin) or copy (Linux)
+  // each input, never hardlink. Requires an isolated runner and a dedicated
+  // build directory. This does not isolate processes or enforce disk quotas.
+  bool experimental_private_workspaces = 6;
 }
 
 message VirtualBuildDirectoryConfiguration {
@@ -367,11 +373,16 @@ message RunnerConfiguration {
 
   // Experimental, virtual build directories only. If nonempty, use a
   // private sparse file in this worker-only directory per execution
-  // thread instead of the shared file_pool. Each thread alternates two
+  // thread instead of the shared file_pool. By default each thread alternates two
   // banks of maximum_file_pool_size_bytes (rounded up to 4 KiB). This
   // also bounds cumulative sector allocations per action, including
   // deleted files. The live file and byte quotas still apply.
   string experimental_sector_arena_directory = 17;
+
+  // Number of sector banks per execution thread. One waits for late
+  // releases before the next action. Two can overlap the wait. Zero
+  // preserves the original two-bank configuration.
+  uint32 experimental_sector_bank_count = 18;
 
   // Additional fields that need to be attached to the ID of the worker,
   // as announced to the scheduler. In addition to the labels specified,
