@@ -359,3 +359,31 @@ func TestMispredictionUsesFirstCleanBank(t *testing.T) {
 		}
 	})
 }
+
+func TestPromotionObservesFailedSibling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failed := errors.New("cleanup failed")
+		s := New(testStorage{clean: func(l Lease) error {
+			if l.Bank == 0 {
+				return failed
+			}
+			return nil
+		}})
+		a := action(root("first"))
+		if _, err := s.Execute(t.Context(), a, &Hint{root("match"), t.Context()}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		second := action(root("match"))
+		second.Run = func(context.Context, Lease) (Completion, error) {
+			t.Fatal("ran after cleanup failed")
+			return Completion{}, nil
+		}
+		if _, err := s.Execute(t.Context(), second, nil); !errors.Is(err, failed) || !errors.Is(err, ErrQuarantined) {
+			t.Fatal(err)
+		}
+		if err := s.Close(); !errors.Is(err, failed) {
+			t.Fatal(err)
+		}
+	})
+}

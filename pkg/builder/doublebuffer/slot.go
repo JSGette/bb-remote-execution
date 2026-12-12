@@ -141,17 +141,22 @@ func (s *Slot) waitClean(ctx context.Context, i int) error {
 	}
 }
 
+func (s *Slot) pollClean(i int) error {
+	select {
+	case err := <-s.banks[i].cleaning:
+		return s.cleaned(i, err)
+	default:
+		return nil
+	}
+}
+
 // firstClean prefers alternation on ties. In particular a misprediction
 // must not strand an already clean bank behind a speculative teardown.
 func (s *Slot) firstClean(ctx context.Context) (int, error) {
 	a, b := s.next, 1-s.next
 	for _, i := range []int{a, b} {
-		select {
-		case err := <-s.banks[i].cleaning:
-			if err := s.cleaned(i, err); err != nil {
-				return 0, err
-			}
-		default:
+		if err := s.pollClean(i); err != nil {
+			return 0, err
 		}
 	}
 	if s.banks[a].cleaning == nil {
@@ -319,6 +324,12 @@ func (s *Slot) Execute(ctx context.Context, a Action, next *Hint) (Completion, e
 		return Completion{}, err
 	}
 	s.next = 1 - l.Bank
+	// A promotion skips firstClean. Check the other bank's health
+	// before starting a command or scheduling further speculation.
+	if err := s.pollClean(s.next); err != nil {
+		s.retire(l)
+		return Completion{}, err
+	}
 	// If the caller recovers a callback panic, this slot must still
 	// refuse further assignments. Let the original panic propagate.
 	finished := false

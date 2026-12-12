@@ -41,11 +41,13 @@ type nativeBank struct {
 // NewNativeStorage creates two persistent directories under a new temporary
 // directory. Existing data in parent is never adopted or cleaned.
 func NewNativeStorage(parent string, dirs cas.DirectoryFetcher, files cas.FileFetcher, parallelism int64) (*NativeStorage, error) {
-	budget, err := NewIOBudget(parallelism, max(1, parallelism/2), 1)
+	budget, err := NewIOBudget(parallelism, parallelism, 2)
 	if err != nil {
 		return nil, err
 	}
-	return NewNativeStorageWithBudget(parent, dirs, files, budget)
+	// One slot runs at most one input walk. The walker already limits
+	// concurrent file requests. Avoid a second semaphore per file.
+	return newNativeStorage(parent, dirs, files, budget)
 }
 
 // NewNativeStorageWithBudget shares limits across execution slots. The
@@ -54,14 +56,22 @@ func NewNativeStorageWithBudget(parent string, dirs cas.DirectoryFetcher, files 
 	if dirs == nil || files == nil || budget == nil || budget.concurrency <= 0 {
 		return nil, errors.New("invalid native storage configuration")
 	}
+	return newNativeStorage(parent, limitedDirectories{dirs, budget}, limitedFiles{files, budget}, budget)
+}
+
+func newNativeStorage(parent string, dirs cas.DirectoryFetcher, files cas.FileFetcher, budget *IOBudget) (*NativeStorage, error) {
+	if dirs == nil || files == nil {
+		return nil, errors.New("missing input fetcher")
+	}
 	dir, err := os.MkdirTemp(parent, "bb-banks-")
 	if err != nil {
 		return nil, err
 	}
 	s := &NativeStorage{
-		parent: dir, budget: budget,
-		dirs:      limitedDirectories{dirs, budget},
-		files:     limitedFiles{files, budget},
+		parent:    dir,
+		budget:    budget,
+		dirs:      dirs,
+		files:     files,
 		downloads: semaphore.NewWeighted(budget.concurrency),
 	}
 	for i := range s.banks {

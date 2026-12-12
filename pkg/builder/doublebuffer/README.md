@@ -1,78 +1,141 @@
 # Two reusable workspaces for macOS
 
-This package implements the workspace controller and a local benchmark from
-the [macOS design draft](../../../doc/darwin-apfs-action-images.md).
-It runs independently of the Buildbarn daemons. No worker configuration changes
-are needed to run it.
+This experimental package implements the workspace controller and a local
+benchmark from the [macOS design draft](../../../doc/darwin-apfs-action-images.md).
+It runs independently of the Buildbarn daemons.
 
-**Use only trusted test data.** The harness runs in a single process under one
-UID. A lease identifies an attempt. It cannot revoke access to files or stop
-processes. Running untrusted actions requires separate identities and access
-controls, a trusted runner that can prove quiescence, worker integration with
-output flushing, and recovery after crashes. Scheduler hints are simulated.
+**Use only trusted test data.** The harness runs under one UID. A lease identifies
+an attempt. It cannot revoke access or stop processes. Production use requires
+separate identities, access controls, a trusted runner that can prove quiescence,
+output flushing, crash recovery and worker integration. Scheduler offers are
+simulated. The stock hardlink baseline deliberately shares inodes and must stay
+confined to the read-only benchmark workload.
 
 ## Run on a Mac
 
 Use Go 1.27.4 (see [go.mod](../../../go.mod)), Xcode Command Line Tools for
 the Go race detector, and a writable local APFS volume for temporary files.
-The first run downloads Go dependencies. No Bazel, CAS server, mount operations
-or elevated privileges are required.
+The first run downloads Go dependencies. No Bazel, running CAS, mounts
+or administrator privileges are required.
 
-From the repository root, run
+From the repository root, start with the quick suite.
 
 ```sh
 ./tools/benchmark-doublebuffer.sh
 ```
 
-The script prints the location of a temporary `results.txt` file, records the
-revision and platform, runs tests with the race detector, then benchmarks
-without it. Save the file before the OS clears temporary storage. To collect
-more samples on an idle Mac, run
+The script prints the location of a temporary `results.txt`, records the
+revision, parameters and platform, runs tests with the race detector, then
+benchmarks without it. Save the file before the OS clears temporary storage.
+Each invocation creates a separate results directory. To select a different
+APFS volume set `TMPDIR` to an existing absolute directory on that volume.
+
+The quick suite runs `BenchmarkVerifiedFill` and `BenchmarkWorkspace`. The first
+measures writing and verifying a 4 KiB input and unlinking it, without cloning.
+The second alternates two roots of 64 or 512 files of 4 KiB with all but one
+digest shared. A simulated action checks one header, sleeps for 0 or 10 ms,
+writes an output and reads it back. The default is 20 actions per case.
+
+## Measure concurrent work
+
+Run the following separately on an idle Mac. The last command also tests
+recursive directory cloning, an optional experiment.
 
 ```sh
-COUNT=3 BENCHTIME=100x ./tools/benchmark-doublebuffer.sh
+BB_LOAD=1 BB_SLOTS=4 BB_FILES=1024 BENCHTIME=10x ./tools/benchmark-doublebuffer.sh
+
+BB_LOAD=1 BB_COLD=1 BB_LATENCY=1ms BENCHTIME=5x ./tools/benchmark-doublebuffer.sh
+
+BB_LOAD=1 BB_TEMPLATES=1 BB_READ_PERCENT=1 BB_FILES=10000 \
+  BB_SLOTS=2 BENCHTIME=5x ./tools/benchmark-doublebuffer.sh
 ```
 
-To select another APFS volume, set `TMPDIR` to an existing absolute directory
-on that volume. The cache and both workspaces must share a volume. Darwin
-tests require real `clonefileat` support and fail if it is unavailable. Linux
-uses a test-only copy for cache correctness and runs only the write benchmarks.
+`BenchmarkLoad` uses a nested SDK subtree, different per-action input markers
+and a mix of 256 B, 4 KiB and 256 KiB files. Each command reads and hashes
+a fraction of the SDK, writes an output, then reads it during simulated upload.
+All slots share eight input permits, four speculative permits, two cleanup
+permits and a cache per method. Input bytes come from memory.
 
-## What to compare
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BB_LOAD` | 0 | Set to 1 to select the concurrent suite. |
+| `BB_SLOTS` | 4 | Number of concurrent slots, 1 to 64. |
+| `BB_FILES` | 1024 | SDK files per tree, 1 to 100000. Start small and check available disk space. |
+| `BB_READ_PERCENT` | 5 | Percentage of SDK files read per action, 1 to 100. |
+| `BB_COLD` | 0 | Set to 1 to start each case with an empty application cache. Later actions can hit that cache. OS caches are untouched. |
+| `BB_LATENCY` | 0s | Additional delay per file fetched from the synthetic source. |
+| `BB_TEMPLATES` | 0 | Enable real recursive Darwin clone tests and a warm template benchmark. |
+| `COUNT` | 1 | Go benchmark repetitions per case. |
+| `BENCHTIME` | 20x | Iterations per slot or a Go benchmark duration. |
+| `BENCH` | suite-dependent | Override the Go benchmark filter, for example `BenchmarkLoad/clone/cleanup` with `BB_LOAD=1`. |
 
-Each case uses Buildbarn's eager input walker, eight download permits, and
-two alternating REv2 roots with 64 or 512 files of 4 KiB each. Consecutive
-trees share all but one file digest. A simulated action checks the first
-header, sleeps for 0 or 10 ms and writes a 4 KiB output. The upload callback
-reads it back. All three roots, including the incorrect prediction, are
-warmed before timing. The input source is in memory.
+### Methods
 
-Compare rows with the same method, file count and simulated duration.
+* `write` creates every file directly.
+* `hardlink` uses Buildbarn's stock hardlinking file fetcher in the concurrent suite.
+* `clone` uses a private, byte- and count-bounded LRU with independent APFS
+  clones. Trusted CAS writes are hashed once while streaming. Cache entries
+  remain pinned during clones. A speculative miss can fill spare capacity
+  or write directly to the staging bank, without evicting foreground data.
+* `template` provisions an immutable, symlink-free SDK subtree directly from
+  authorized CAS inputs before timing. A matching REv2 directory digest at
+  any depth lets the walker request a recursive APFS clone. A miss takes the
+  standard walk. Clone failures abort preparation. Provisioning and disposal
+  of the shared template are outside the timer. Measure those separately
+  before choosing an allowlist.
 
-| Mode | Work on the other bank during execution |
+Darwin uses real file clones. Linux runs write and hardlink benchmarks and
+emulates file clones only in correctness tests. The portable template test
+uses a copy stand-in unless `BB_TEMPLATES=1` on Darwin. The experimental
+template path still incurs filesystem metadata work and full cleanup.
+All methods materialize the complete input tree before execution.
+
+### Modes
+
+| Mode | Work on the other bank |
 | --- | --- |
-| `serial` | None. Reuse one bank and wait for cleanup each time. |
-| `cleanup` | Clean the previous tree. Prepare the next root on assignment. |
-| `lookahead` | Clean, then stage the correct next root before assignment. |
-| `mispredict` | Stage a different root. Cancel, join and discard it before preparing the assigned root. |
+| `serial` | Reuse one bank and wait for cleanup each time. |
+| `cleanup` | Clean the previous tree and prepare the next root on assignment. |
+| `lookahead` | Clean and stage a correct hint at the start of execution. |
+| `mixed-late` | Offer a hint halfway through reading inputs, with every fourth offer incorrect. Concurrent suite only. |
+| `mispredict` | Offer a different root. Cancel and join its writers, then use the first clean bank. |
 
-The `write` method creates every file directly. The `clone` method uses
-a bounded, private cache and copy-on-write APFS clones. Cache entries are
-verified by size, digest and executable bit on fill. Bucket collisions
-can cause extra fetches. No hard links are used.
+### Interpret the results
 
-* `ns/op` measures wall time per completed action, including first preparation,
-  background work and the final drain. Lower is better for throughput.
-* `p50-ready-us` and `p95-ready-us` measure the delay between assignment and
-  entry into the command callback, in microseconds. Use longer runs for p95.
-* `fetches/op` counts file requests to the in-memory source per completed action,
-  including discarded work. The initial warmup is excluded.
+* `actions/s` is total concurrent throughput. In the concurrent suite each
+  slot runs `b.N` actions, so Go's `ns/op`, `B/op` and `allocs/op` cover one
+  action per slot together. In the quick suite an operation is one action.
+  The timer includes first preparation, background work and final drain.
+* `p50-ready-us` and `p95-ready-us` include waiting for the previous cleanup
+  in serial mode and stop at command entry. Gather at least 100 observations
+  before interpreting p95.
+* `prepare-us` and `clean-us` sum elapsed work across both banks including
+  discarded hints and semaphore waits, normalized per action. These phases
+  overlap and their sum may exceed wall time.
+* `fetches` counts requests reaching the in-memory file source per completed
+  action, including discarded work. The initial warmup is excluded.
 
-Use `serial` vs `cleanup` to measure the benefit of alternating banks, then
-compare `lookahead` and `mispredict` against `cleanup` to estimate the benefit
-and cost of hints. Check both latency and throughput. A shorter start delay can
-come at the cost of more background I/O.
+Compare like-for-like methods, input counts, cache state and concurrency.
+Use `serial` vs `cleanup` to isolate the effect of alternating workspaces,
+then compare early, late and incorrect hints against `cleanup`. Alternate
+test order between runs and check CPU load and thermal throttling. Real
+NFSv4.1 traffic, network CAS, compiler work and sandbox overhead require an
+end-to-end run on the same target graph with comparable cache state.
 
-This benchmark does not measure NFSv4.1, remote CAS traffic, a real compiler,
-or sandbox overhead. Quantifying the reported NFS slowdown requires a separate
-end-to-end run of the same build with equivalent cache state and concurrency.
+## Controller integration notes
+
+Create one `IOBudget` per worker and pass it to every
+`NewNativeStorageWithBudget`. Keep the speculative limit below the input
+limit to reserve foreground capacity. `NewNativeStorage` is for standalone
+single-slot use. It relies on the walker's local file semaphore. Attach
+optional templates before preparing any work. All storage and cache handles
+must remain live through `Slot.Close`. Drain all attached slots before
+disposing of templates. Use only a direct sequential CAS fetcher for cache
+fills.
+
+`Execute` accepts an early suggestion. During `Run`, `OfferHint` can accept
+one later suggestion for the exact active lease. Revoke its context on expiry.
+Every command still requires an assignment. The trusted callback must confirm
+the exact lease and wait for all writers to stop. After upload and flush,
+the controller schedules cleanup and checks for a clean bank before reuse.
+Treat a quarantine as a worker health failure.
