@@ -21,9 +21,13 @@ stop() {
 trap stop EXIT
 trap 'exit 1' INT TERM
 for service in storage scheduler worker runner; do
-    "$bin/bb_$service" "$run/$service.json" >"$run/$service.log" 2>&1 &
+    command=("$bin/bb_$service" "$run/$service.json")
+    if [[ $service == runner && ${3:-} == --isolated ]]; then
+        command=(python3 "$(dirname "$0")/reap.py" "${command[@]}")
+    fi
+    "${command[@]}" >"$run/$service.log" 2>&1 &
     pids+=("$!")
-    if [[ $service == worker ]]; then
+    if [[ $service == worker && ! -d $run/inputs ]]; then
         for ((i=0;i<200;i++)); do
             mountpoint -q "$run/build" && break
             sleep .05

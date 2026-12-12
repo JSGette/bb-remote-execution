@@ -6,7 +6,10 @@ from pathlib import Path
 
 root = Path(sys.argv[1]).resolve()
 mode = sys.argv[2]
-assert mode in ("stock", "arena")
+assert mode in ("stock", "arena", "single", "native")
+isolated = "--isolated" in sys.argv[3:]
+if mode in ("single", "native") and not isolated:
+    raise SystemExit("Use --isolated for single/native runs")
 allow = {"allow": {}}
 mb = 1024 * 1024
 common = {"global": {}, "maximumMessageSizeBytes": 4 * mb}
@@ -108,6 +111,7 @@ save(
     "runner",
     {
         "buildDirectoryPath": mount,
+        "experimentalLinuxBubblewrap": isolated,
         "global": {},
         "grpcServers": [{"listenPaths": [socket], "authenticationPolicy": allow}],
     },
@@ -152,10 +156,23 @@ worker = dict(
         "cacheReplacementPolicy": "LEAST_RECENTLY_USED",
     },
 )
-if mode == "stock":
+if mode == "native":
+    directory = worker["buildDirectories"][0]
+    del directory["virtual"]
+    (root / "inputs").mkdir(exist_ok=True)
+    directory["native"] = {
+        "buildDirectoryPath": mount,
+        "cacheDirectoryPath": str(root / "inputs"),
+        "maximumCacheFileCount": 100000,
+        "maximumCacheSizeBytes": 512 * mb,
+        "experimentalPrivateWorkspaces": True,
+    }
+elif mode == "stock":
     worker["filePool"] = {
         "blockDevice": {"file": {"path": str(root / "bitmap"), "sizeBytes": 1024 * mb}}
     }
 else:
     worker["buildDirectories"][0]["runners"][0]["experimentalSectorArenaDirectory"] = str(root)
+    if mode == "single":
+        worker["buildDirectories"][0]["runners"][0]["experimentalSectorBankCount"] = 1
 save("worker", worker)

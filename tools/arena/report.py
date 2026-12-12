@@ -114,14 +114,20 @@ def read_run(run, mode, workload):
     attempts = Counter(re.findall(r" Action: .*?/action/([0-9a-f]{64})-", worker))
     check(attempts.keys() == digests.keys() and attempts >= digests, f"{run}: action mismatch")
     records = re.findall(r"Sector arena action=(\w+) bank=(\d) sectors=(\d+) drained=(\w+)", worker)
-    if mode == "arena":
+    native = re.findall(r"Private workspace action=(\w+) bank=(\d) generation=(\d+)", worker)
+    check(bool(native) == (mode == "native"), f"{run}: unexpected native workspace mode")
+    if mode == "native":
+        check(Counter(r[0] for r in native) == attempts, f"{run}: missing private workspace record")
+        check({r[1] for r in native} == {"0", "1"}, f"{run}: inactive workspace")
+    if mode in ("arena", "single"):
         check(Counter(r[0] for r in records) == attempts, f"{run}: missing bank record")
+        expected = {"0"} if mode == "single" else {"0", "1"}
         check(
-            {r[1] for r in records} == {"0", "1"} and all(int(r[2]) for r in records),
+            {r[1] for r in records} == expected and all(int(r[2]) for r in records),
             f"{run}: inactive bank or empty allocation",
         )
     else:
-        check(not records, f"{run}: expected stock worker")
+        check(not records, f"{run}: unexpected sector arena")
     log = (run / "bazel.log").read_text()
     n = len(WORKLOADS[workload][1])
     check(f"Executed {n} out of {n} tests: {n} tests pass." in log, f"{run}: tests did not pass")
@@ -150,6 +156,7 @@ def read_run(run, mode, workload):
         if u["@type"].endswith("FilePoolResourceUsage")
     ]
     check(len(usage) == attempts.total(), f"{run}: missing file pool statistics")
+    banks = records or native
     row = {
         "run": run.name,
         "elapsed_s": elapsed,
@@ -159,14 +166,25 @@ def read_run(run, mode, workload):
         "upload_sum_s": upload["sum_s"],
         "files": sum(int(u.get("filesCreated", 0)) for u in usage),
         "written_bytes": sum(int(u.get("writesSizeBytes", 0)) for u in usage),
-        "bank_0": sum(r[1] == "0" for r in records),
-        "bank_1": sum(r[1] == "1" for r in records),
+        "bank_0": sum(r[1] == "0" for r in banks),
+        "bank_1": sum(r[1] == "1" for r in banks),
         "sectors": sum(int(r[2]) for r in records),
         "deferred": sum(r[3] == "false" for r in records),
     }
+    if mode == "native":
+        # The naive directory uses POSIX I/O directly. Its empty FilePool
+        # statistics do not indicate that no files were written.
+        for key in ("files", "written_bytes", "sectors", "deferred"):
+            row[key] = ""
+    if (run.parent / "modes").exists():
+        check(
+            json.loads((run / "runner.json").read_text())["experimentalLinuxBubblewrap"],
+            f"{run}: missing input sandbox",
+        )
+        row["input_sum_s"] = round(sum(seconds("inputFetchStart", "inputFetchCompleted")), 3)
     print(
-        f"{run.name}: {elapsed:.3f}s, {attempts.total()} attempts, "
-        f"{row['deferred']} deferred drains"
+        f"{run.name}: {elapsed:.3f}s, {attempts.total()} attempts"
+        + (f", {row['deferred']} deferred drains" if records else "")
     )
     return row, (digests, artifacts), breakdown
 
@@ -183,16 +201,22 @@ def main(root):
     # Results from the original GoogleTest harness have no marker.
     workload = marker.read_text().strip() if marker.exists() else "gtest"
     check(workload in WORKLOADS, f"Unknown workload {workload}")
-    times = {"stock": [], "arena": []}
+    modes = root / "modes"
+    if modes.exists():
+        check(modes.read_text().split() == ["stock", "single", "native"], "Unexpected modes")
+        times = {"stock": [], "single": [], "native": []}
+    else:
+        times = {"stock": [], "arena": []}
     phases = []
     reference = None
     rows = []
-    # In even pairs the arena runs first. An interrupted pair must
-    # never silently disappear from the sample.
-    pairs = {int(d.name.split("-")[0]) for mode in times for d in root.glob(f"*-{mode}")}
-    check(pairs, "No benchmark runs found")
-    check(pairs == set(range(1, len(pairs) + 1)), "Missing benchmark pair")
-    for pair in sorted(pairs):
+    # Account for the rotated starting mode and reject interrupted rounds.
+    rounds = {int(d.name.split("-")[0]) for mode in times for d in root.glob(f"*-{mode}")}
+    check(rounds, "No benchmark runs found")
+    planned = root / "rounds"
+    count = int(planned.read_text()) if planned.exists() else len(rounds)
+    check(rounds == set(range(1, count + 1)), "Missing benchmark round")
+    for pair in sorted(rounds):
         for mode, samples in times.items():
             run = root / f"{pair}-{mode}"
             check(run.is_dir(), f"Missing run {run}")
@@ -205,13 +229,15 @@ def main(root):
             samples.append(row["elapsed_s"])
     write_csv(root / "summary.csv", rows)
     write_csv(root / "phases.csv", phases)
-    stock, arena = times.values()
+    stock = times.pop("stock")
     print(f"Matched {reference[0].total()} actions and {len(reference[1])} non-test outputs.")
-    delta = median(a / s - 1 for a, s in zip(arena, stock))
-    print(
-        f"Median stock {median(stock):.3f}s, arena {median(arena):.3f}s, "
-        f"median paired elapsed change {delta:+.2%}"
-    )
+    print(f"Median stock {median(stock):.3f}s")
+    for mode, samples in times.items():
+        delta = median(a / s - 1 for a, s in zip(samples, stock))
+        print(f"Median {mode} {median(samples):.3f}s, median paired elapsed change {delta:+.2%}")
+    if modes.exists():
+        delta = median(n / s - 1 for n, s in zip(times["native"], times["single"]))
+        print(f"Native vs single, median paired elapsed change {delta:+.2%}")
 
 
 if __name__ == "__main__":

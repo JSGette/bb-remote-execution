@@ -1,0 +1,47 @@
+# Two concurrent actions see the same digest and reuse identical paths.
+# A third action checks the digest after both have finished.
+[
+    genrule(
+        name = name,
+        srcs = ["shared.txt", name + ".private"],
+        outs = [name + ".out"],
+        cmd = """
+            set -eu
+            test "$$PWD" = /work
+            test "$$(cat {mine}.private)" = {mine}
+            test ! -e {other}.private
+            test ! -e "$$BB_PRIVATE_PATH"
+            ln -s "$$BB_PRIVATE_PATH" sibling
+            test ! -e sibling
+            test "$$(cat shared.txt)" = original
+            if chmod u+w shared.txt 2>/dev/null && test -w shared.txt; then
+                echo {mine} >shared.txt
+            else
+                rm shared.txt
+                echo {mine} >shared.txt
+            fi
+            echo {mine} >/tmp/private
+            sleep 1
+            test "$$(cat /tmp/private)" = {mine}
+            test "$$(cat shared.txt)" = {mine}
+            echo {mine} >$@
+        """.format(mine = name, other = other),
+    )
+    for name, other in [("left", "right"), ("right", "left")]
+]
+
+genrule(
+    name = "check",
+    srcs = ["shared.txt", ":left", ":right"],
+    outs = ["checked"],
+    cmd = """
+        set -eu
+        test "$$(cat shared.txt)" = original
+        test "$$(cat $(location :left))" = left
+        test "$$(cat $(location :right))" = right
+        test ! -e /tmp/private
+        test ! -e left.private
+        test ! -e right.private
+        echo ok >$@
+    """,
+)

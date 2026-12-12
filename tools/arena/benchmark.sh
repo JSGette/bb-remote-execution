@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # End-to-end Linux x86-64 benchmark. Use a disposable, single-user host.
-# Usage: benchmark.sh [PAIRS] [gtest|abseil]
+# Usage: benchmark.sh [ROUNDS] [gtest|abseil] [--isolated]
 set -euo pipefail
-pairs=${1:-3}
+rounds=${1:-3}
 workload=${2:-gtest}
-if (( $# > 2 )) || [[ ! $pairs =~ ^[1-9][0-9]*$ || ! $workload =~ ^(gtest|abseil)$ ]]; then
-    echo "Usage: $0 [PAIRS] [gtest|abseil]" >&2
+if (( $# > 3 )) || [[ $# == 3 && $3 != --isolated ]] || [[ ! $rounds =~ ^[1-9][0-9]*$ || ! $workload =~ ^(gtest|abseil)$ ]]; then
+    echo "Usage: $0 [ROUNDS] [gtest|abseil] [--isolated]" >&2
     exit 2
 fi
 here=$(dirname "$(realpath "$0")")
@@ -71,4 +71,4 @@ overlay.write_text(text.replace(needle, needle[:-2] + "s.(*grpc.Server),"))
 (root / "overlay.json").write_text(json.dumps({"Replace": {str(src): str(overlay)}}))
 PY
 (cd "$storage" && go build -overlay="$work/overlay.json" -o "$work/bin/bb_storage" ./cmd/bb_storage)
-"$here/run.sh" "$work/bin" "$work/$workload" "$work/results" "$pairs" "$workload"
+"$here/run.sh" "$work/bin" "$work/$workload" "$work/results" "$rounds" "$workload" "${@:3}"

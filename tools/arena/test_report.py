@@ -61,3 +61,13 @@ class ReportTest(unittest.TestCase):
         (self.root / "1-arena").mkdir()
         with self.assertRaisesRegex(ValueError, "Missing run"):
             report.main(self.root)
+
+    def test_isolated_round_requires_all_three_modes(self):
+        (self.root / "modes").write_text("stock\nsingle\nnative\n")
+        (self.root / "1-native").mkdir()
+        (self.root / "1-single").mkdir()
+        with self.assertRaisesRegex(ValueError, "Missing run .*1-stock"):
+            report.main(self.root)
+        (self.root / "rounds").write_text("3\n")
+        with self.assertRaisesRegex(ValueError, "Missing benchmark round"):
+            report.main(self.root)
