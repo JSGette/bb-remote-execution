@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: run.sh BIN_DIR GOOGLETEST RESULTS [PAIRS]
+# Usage: run.sh BIN_DIR PROJECT RESULTS [PAIRS] [gtest|abseil]
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")
 bin=$(realpath "$1")
@@ -7,6 +7,8 @@ project=$(realpath "$2")
 mkdir -m 700 "$3"
 results=$(realpath "$3")
 pairs=${4:-3}
+workload=${5:-gtest}
+[[ $pairs =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive pair count" >&2; exit 2; }
 export GOMAXPROCS=4
 cd "$project"
 bazel=("${BAZEL:-bazel}" --host_jvm_args=-XX:ActiveProcessorCount=4 --nohome_rc --noworkspace_rc)
@@ -14,7 +16,18 @@ if [[ -n ${BAZEL_ROOT:-} ]]; then bazel+=("--output_user_root=$BAZEL_ROOT"); fi
 flags=(--override_repository="rules_cc=$RULES_CC" --override_repository="rules_python=$RULES_PYTHON"
     --enable_workspace --noenable_bzlmod --jobs=2)
 if [[ -n ${DISTDIR:-} ]]; then flags+=("--distdir=$DISTDIR"); fi
-targets=(//:gtest_samples //:sample9_unittest //:sample10_unittest)
+case "$workload" in
+    gtest)
+        targets=(//:gtest_samples //:sample9_unittest //:sample10_unittest)
+        ;;
+    abseil)
+        flags+=(--override_repository="platforms=$PLATFORMS")
+        targets=(//absl/strings:str_cat_test //absl/time:time_test
+            //absl/container:flat_hash_map_test //absl/status:status_test)
+        ;;
+    *) echo "Unknown workload: $workload" >&2; exit 2 ;;
+esac
+printf '%s\n' "$workload" >"$results/workload"
 # Resolve repositories before starting the first measured build.
 "${bazel[@]}" build "${flags[@]}" --nobuild "${targets[@]}" >"$results/prepare.log" 2>&1
 pid=
@@ -45,7 +58,7 @@ for ((i=1;i<=pairs;i++)); do
         # Workers retry initial readiness checks with up to 5s jitter.
         sleep 6
         kill -0 "$pid"
-        timeout 180 "${bazel[@]}" test "${flags[@]}" --remote_executor=grpc://127.0.0.1:18980 \
+        timeout 600 "${bazel[@]}" test "${flags[@]}" --remote_executor=grpc://127.0.0.1:18980 \
             --remote_instance_name=bench --remote_default_exec_properties=OSFamily=linux \
             --spawn_strategy=remote --strategy=TestRunner=remote --noremote_local_fallback \
             --noremote_accept_cached --nocache_test_results --remote_download_outputs=all \

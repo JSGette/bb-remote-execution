@@ -2,6 +2,7 @@
 
 import csv
 import json
+import math
 import re
 import sys
 from collections import Counter
@@ -9,14 +10,39 @@ from datetime import datetime
 from pathlib import Path
 from statistics import median
 
+# A missing or skipped target should fail even if all builds skipped it.
+# These counts describe the pinned Linux toolchain and source versions.
+WORKLOADS = {
+    "gtest": (
+        {"source": 27, "link": 6, "test": 3},
+        {"//:gtest_samples", "//:sample9_unittest", "//:sample10_unittest"},
+        60,
+    ),
+    "abseil": (
+        {"source": 144, "header": 143, "link": 63, "test": 4},
+        {
+            "//absl/strings:str_cat_test",
+            "//absl/time:time_test",
+            "//absl/container:flat_hash_map_test",
+            "//absl/status:status_test",
+        },
+        637,
+    ),
+}
+
 
 def spawns(path):
     decoder = json.JSONDecoder()
-    data = path.read_text().strip()
-    while data:
-        action, end = decoder.raw_decode(data)
+    # Advance a cursor instead of copying the remaining multi-MiB log
+    # after each spawn. Bazel does not insert separators between records.
+    data = path.read_text()
+    offset = 0
+    while offset < len(data):
+        if data[offset].isspace():
+            offset += 1
+            continue
+        action, offset = decoder.raw_decode(data, offset)
         yield action
-        data = data[end:].lstrip()
 
 
 def check(ok, message):
@@ -24,26 +50,66 @@ def check(ok, message):
         raise ValueError(message)
 
 
-def read_run(run, mode):
-    actions = list(spawns(run / "actions.json"))
-    check(
-        Counter(a["mnemonic"] for a in actions)
-        == {"CppCompile": 27, "CppLink": 6, "TestRunner": 3},
-        f"{run}: unexpected action mix",
-    )
-    check(
-        all(a["runner"] == "remote" and not a["cacheHit"] and a["exitCode"] == 0 for a in actions),
-        f"{run}: local, cached or failed spawn",
-    )
-    digests = Counter(a["digest"]["hash"] for a in actions)
-    # Test XML and logs contain timestamps.
-    artifacts = {
-        o["path"]: o["digest"]["hash"]
-        for a in actions
-        if a["mnemonic"] != "TestRunner"
-        for o in a["actualOutputs"]
+def phase(action):
+    mnemonic = action["mnemonic"]
+    if mnemonic == "CppCompile":
+        # Abseil opts into parse_headers. Bazel 8 reports those checks as
+        # CppCompile but they emit a .processed marker instead of an object.
+        if any(o["path"].endswith(".processed") for o in action["actualOutputs"]):
+            return "header"
+        return "source"
+    return {"CppLink": "link", "TestRunner": "test"}.get(mnemonic, mnemonic)
+
+
+def phase_stats(run, kind, durations):
+    times = sorted(durations)
+    return {
+        "run": run.name,
+        "phase": kind,
+        "actions": len(times),
+        "sum_s": round(sum(times), 3),
+        "median_s": round(median(times), 5),
+        "p95_s": round(times[math.ceil(0.95 * len(times)) - 1], 5),
+        "max_s": round(times[-1], 5),
     }
-    check(len(artifacts) == 60, f"{run}: missing output")
+
+
+def inspect_spawns(run, workload):
+    expected_counts, expected_tests, output_count = WORKLOADS[workload]
+    durations = {}
+    digests = Counter()
+    artifacts = {}
+    tests = set()
+    for a in spawns(run / "actions.json"):
+        check(
+            a["runner"] == "remote" and not a["cacheHit"] and a["exitCode"] == 0,
+            f"{run}: local, cached or failed spawn for {a['targetLabel']}",
+        )
+        digests[a["digest"]["hash"]] += 1
+        kind = phase(a)
+        seconds = float(a["metrics"]["executionWallTime"].removesuffix("s"))
+        durations.setdefault(kind, []).append(seconds)
+        if kind == "test":
+            # Test XML and logs contain timestamps.
+            tests.add(a["targetLabel"])
+        else:
+            for output in a["actualOutputs"]:
+                path = output["path"]
+                check(path not in artifacts, f"{run}: duplicate output {path}")
+                artifacts[path] = output["digest"]["hash"]
+    counts = {kind: len(times) for kind, times in durations.items()}
+    check(counts == expected_counts, f"{run}: unexpected action mix {counts}")
+    check(tests == expected_tests, f"{run}: unexpected test targets {tests}")
+    check(
+        len(artifacts) == output_count,
+        f"{run}: expected {output_count} outputs, got {len(artifacts)}",
+    )
+    breakdown = [phase_stats(run, kind, times) for kind, times in sorted(durations.items())]
+    return digests, artifacts, breakdown
+
+
+def read_run(run, mode, workload):
+    digests, artifacts, breakdown = inspect_spawns(run, workload)
     worker = (run / "worker.log").read_text()
     attempts = Counter(re.findall(r" Action: .*?/action/([0-9a-f]{64})-", worker))
     check(attempts.keys() == digests.keys() and attempts >= digests, f"{run}: action mismatch")
@@ -57,7 +123,8 @@ def read_run(run, mode):
     else:
         check(not records, f"{run}: expected stock worker")
     log = (run / "bazel.log").read_text()
-    check("3 tests pass" in log, f"{run}: tests did not pass")
+    n = len(WORKLOADS[workload][1])
+    check(f"Executed {n} out of {n} tests: {n} tests pass." in log, f"{run}: tests did not pass")
     elapsed = float(re.search(r"Elapsed time: ([0-9.]+)s", log)[1])
     metadata = [
         json.loads(line.split("ExecuteResponse: ", 1)[1])["result"]["executionMetadata"]
@@ -70,8 +137,12 @@ def read_run(run, mode):
         def stamp(m, key):
             return datetime.fromisoformat(m[key + "Timestamp"])
 
-        return round(sum((stamp(m, end) - stamp(m, start)).total_seconds() for m in metadata), 3)
+        return [(stamp(m, end) - stamp(m, start)).total_seconds() for m in metadata]
 
+    # The worker's final phase spans output collection, directory close
+    # and storage flush. The outer arena executor retires the bank later.
+    upload = phase_stats(run, "output", seconds("outputUploadStart", "outputUploadCompleted"))
+    breakdown.append(upload)
     usage = [
         u
         for m in metadata
@@ -83,9 +154,9 @@ def read_run(run, mode):
         "run": run.name,
         "elapsed_s": elapsed,
         "attempts": attempts.total(),
-        "worker_sum_s": seconds("workerStart", "workerCompleted"),
-        "execution_sum_s": seconds("executionStart", "executionCompleted"),
-        "upload_sum_s": seconds("outputUploadStart", "outputUploadCompleted"),
+        "worker_sum_s": round(sum(seconds("workerStart", "workerCompleted")), 3),
+        "execution_sum_s": round(sum(seconds("executionStart", "executionCompleted")), 3),
+        "upload_sum_s": upload["sum_s"],
         "files": sum(int(u.get("filesCreated", 0)) for u in usage),
         "written_bytes": sum(int(u.get("writesSizeBytes", 0)) for u in usage),
         "bank_0": sum(r[1] == "0" for r in records),
@@ -97,29 +168,45 @@ def read_run(run, mode):
         f"{run.name}: {elapsed:.3f}s, {attempts.total()} attempts, "
         f"{row['deferred']} deferred drains"
     )
-    return row, (digests, artifacts)
+    return row, (digests, artifacts), breakdown
+
+
+def write_csv(path, rows):
+    with path.open("w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=rows[0].keys(), lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def main(root):
+    marker = root / "workload"
+    # Results from the original GoogleTest harness have no marker.
+    workload = marker.read_text().strip() if marker.exists() else "gtest"
+    check(workload in WORKLOADS, f"Unknown workload {workload}")
     times = {"stock": [], "arena": []}
+    phases = []
     reference = None
     rows = []
-    for d in sorted(root.glob("*-stock")):
+    # In even pairs the arena runs first. An interrupted pair must
+    # never silently disappear from the sample.
+    pairs = {int(d.name.split("-")[0]) for mode in times for d in root.glob(f"*-{mode}")}
+    check(pairs, "No benchmark runs found")
+    check(pairs == set(range(1, len(pairs) + 1)), "Missing benchmark pair")
+    for pair in sorted(pairs):
         for mode, samples in times.items():
-            run = d.with_name(d.name.removesuffix("stock") + mode)
-            row, actual = read_run(run, mode)
+            run = root / f"{pair}-{mode}"
+            check(run.is_dir(), f"Missing run {run}")
+            row, actual, breakdown = read_run(run, mode, workload)
+            phases.extend(breakdown)
             rows.append(row)
             if reference is None:
                 reference = actual
             check(actual == reference, f"{run}: action or output digest changed")
             samples.append(row["elapsed_s"])
-    check(rows, "No benchmark runs found")
-    with (root / "summary.csv").open("w", newline="") as out:
-        writer = csv.DictWriter(out, fieldnames=rows[0].keys(), lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(rows)
+    write_csv(root / "summary.csv", rows)
+    write_csv(root / "phases.csv", phases)
     stock, arena = times.values()
-    print(f"Matched {len(reference[0])} actions and {len(reference[1])} compile/link outputs.")
+    print(f"Matched {reference[0].total()} actions and {len(reference[1])} non-test outputs.")
     delta = median(a / s - 1 for a, s in zip(arena, stock))
     print(
         f"Median stock {median(stock):.3f}s, arena {median(arena):.3f}s, "
