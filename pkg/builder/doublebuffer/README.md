@@ -2,13 +2,16 @@
 
 This experimental package implements the workspace controller and a local
 benchmark from the [macOS design draft](../../../doc/darwin-apfs-action-images.md).
-It runs independently of the Buildbarn daemons.
+The local benchmark below runs independently of the Buildbarn daemons.
+The opt-in `experimentalPrivateWorkspaces` path also connects the controller
+and private input cache to `bb_worker`. See the [isolated Linux comparison](../../../doc/linux-isolated-abseil.md)
+for the scope, input protection tests and remaining limitations.
 
 **Use only trusted test data.** The harness runs under one UID. A lease identifies
 an attempt. It cannot revoke access or stop processes. Production use requires
 separate identities, access controls, a trusted runner that can prove quiescence,
-output flushing, crash recovery and worker integration. Scheduler offers are
-simulated. The stock hardlink baseline deliberately shares inodes and must stay
+verified output handling and crash recovery. Scheduler offers are
+simulated in the local benchmark and disabled in the worker. The stock hardlink baseline deliberately shares inodes and must stay
 confined to the read-only benchmark workload.
 
 ## Run on a Mac

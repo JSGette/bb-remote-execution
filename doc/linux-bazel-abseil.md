@@ -1,5 +1,7 @@
 # Abseil C++ on Buildbarn with a two-bank file pool
 
+See also the [three-way comparison with per-action input isolation](linux-isolated-abseil.md).
+
 **Linux x86-64, 12 December 2026.** Keep the bitmap pool as the default
 for this workload. The two-bank allocator took longer in two of three
 pairs. The median paired change was **+3.85%**. Three pairs with large

@@ -4,6 +4,8 @@
 
 **Decision requested** Approve Stage A for `bb_worker` and `bb_runner` with the existing scheduler. The worker manages two persistent APFS workspaces. The runner must confirm that the previous command and its writers have stopped before the worker collects outputs. Stage B adds an optional scheduler hint for preparing the next input tree.
 
+**Implementation note** The [Linux experiment](linux-isolated-abseil.md) tests background deletion with private input copies and an isolated runner. Two native directories allow deletion to overlap with execution. A sector allocator can instead reset one range in constant time after its handles close. These are independent choices. The Linux experiment does not validate APFS or the macOS isolation design.
+
 ## 1. Design decision
 
 While a command runs in workspace A, the worker cleans the previous generation of B and prepares the inputs for the next eligible action in B. After the current result is safe and the scheduler assigns the next action, the worker switches to B. A becomes the maintenance workspace. Both workspaces stay on mounted storage for the lifetime of the worker.

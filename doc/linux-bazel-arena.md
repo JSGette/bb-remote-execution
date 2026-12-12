@@ -1,5 +1,7 @@
 # GoogleTest on Buildbarn with a two-bank file pool
 
+See also the [three-way comparison with per-action input isolation](linux-isolated-abseil.md).
+
 **Linux x86-64, 12 December 2026.** The worker ran Google's
 [GoogleTest 1.11.0 Bazel targets](https://github.com/google/googletest/blob/e2239ee6043f73722e7aa812a459f54a28552929/BUILD.bazel)
 through the full remote execution stack. The sector allocator works end to
