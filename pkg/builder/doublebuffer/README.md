@@ -36,6 +36,59 @@ The second alternates two roots of 64 or 512 files of 4 KiB with all but one
 digest shared. A simulated action checks one header, sleeps for 0 or 10 ms,
 writes an output and reads it back. The default is 20 actions per case.
 
+## Compile and link a generated Go project
+
+Use the host Go toolchain and a temporary directory that permits execution.
+Start with one slot, 128 generated library files and five actions per case.
+
+```sh
+BB_GO=1 ./tools/benchmark-doublebuffer.sh
+```
+
+For a larger run on APFS with directory templates, use
+
+```sh
+BB_GO=1 BB_SLOTS=4 BB_FILES=256 BB_TEMPLATES=1 BENCHTIME=10x \
+  ./tools/benchmark-doublebuffer.sh
+```
+
+[BenchmarkGoBuild](go_build_test.go) generates a deterministic library and
+three variants of `main.go`. Each numbered source file contributes eight
+non-inlined arithmetic functions. A generated dispatch table in `run.go`
+keeps every function reachable. The two assigned programs use different
+seeds. The third is reserved for incorrect predictions.
+
+Before timing, the harness runs `go list -deps -export runtime` with cgo
+disabled and copies the runtime and dependency archives into the synthetic
+CAS. All import paths in `importcfg` resolve to files inside the action tree.
+The compiler and linker executables themselves come from the host toolchain.
+
+Each action uses a fresh tree. It runs the Go compiler twice to produce
+`mix.a` and `main.a`, invokes the Go linker in internal mode, executes
+the binary and checks its output against the independently calculated
+value for the assigned seed. Finally the simulated upload hashes the
+executable. Direct tool invocation bypasses Go's build cache for the
+generated packages. In `mixed-late` mode the hint arrives between the two
+compiler invocations. The optional template covers `deps/`, including the
+shared library sources, import configuration and SDK archives.
+
+* `compile-us/action` combines the two compiler invocations.
+* `link-us/action` measures linking. Both tool metrics include process startup.
+* `verify-us/action` measures running the executable. `collect-us/action`
+  measures reading and hashing it. Both are included in total throughput.
+* Go benchmark allocations describe the harness process only. CPU and heap
+  usage inside the compiler and linker are outside these counters.
+
+The Go suite accepts `BB_FILES` from 1 through 2048 plus the shared
+`BB_SLOTS`, `BB_COLD`, `BB_LATENCY`, `BB_TEMPLATES`, `BENCHTIME`, and
+`COUNT` options. All generated files are compiled, regardless of
+`BB_READ_PERCENT`. Set `GOMAXPROCS` to control Go parallelism consistently
+across runs. To isolate one method and mode, run
+
+```sh
+BB_GO=1 BENCH='BenchmarkGoBuild/clone/lookahead' ./tools/benchmark-doublebuffer.sh
+```
+
 ## Measure concurrent work
 
 Run the following separately on an idle Mac. The last command also tests
@@ -119,7 +172,7 @@ Compare like-for-like methods, input counts, cache state and concurrency.
 Use `serial` vs `cleanup` to isolate the effect of alternating workspaces,
 then compare early, late and incorrect hints against `cleanup`. Alternate
 test order between runs and check CPU load and thermal throttling. Real
-NFSv4.1 traffic, network CAS, compiler work and sandbox overhead require an
+NFSv4.1 traffic, network CAS, production builds and sandbox overhead require an
 end-to-end run on the same target graph with comparable cache state.
 
 ## Controller integration notes

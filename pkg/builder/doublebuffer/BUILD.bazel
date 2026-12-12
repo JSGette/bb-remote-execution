@@ -29,6 +29,7 @@ go_test(
         "benchmark_test.go",
         "budget_test.go",
         "clone_test.go",
+        "go_build_test.go",
         "load_test.go",
         "native_test.go",
         "slot_test.go",

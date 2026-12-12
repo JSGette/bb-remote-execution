@@ -67,11 +67,16 @@ func BenchmarkLoad(b *testing.B) {
 	if os.Getenv("BB_LOAD") != "1" {
 		b.Skip("set BB_LOAD=1 to run the larger workspace benchmarks")
 	}
+	cfg := loadConfig(b, 4, 1024, 100000)
+	cfg.readPercent = loadInt(b, "BB_READ_PERCENT", 5, 100)
+	cfg.matrix(b, fmt.Sprintf("read=%d", cfg.readPercent), cfg.bench)
+}
+
+func loadConfig(b *testing.B, slots, files, maxFiles int) workload {
 	cfg := workload{
-		slots:       loadInt(b, "BB_SLOTS", 4, 64),
-		files:       loadInt(b, "BB_FILES", 1024, 100000),
-		readPercent: loadInt(b, "BB_READ_PERCENT", 5, 100),
-		cold:        os.Getenv("BB_COLD") == "1",
+		slots: loadInt(b, "BB_SLOTS", slots, 64),
+		files: loadInt(b, "BB_FILES", files, maxFiles),
+		cold:  os.Getenv("BB_COLD") == "1",
 	}
 	if v := os.Getenv("BB_LATENCY"); v != "" {
 		delay, err := time.ParseDuration(v)
@@ -80,6 +85,10 @@ func BenchmarkLoad(b *testing.B) {
 		}
 		cfg.delay = delay
 	}
+	return cfg
+}
+
+func (w workload) matrix(b *testing.B, detail string, bench func(*testing.B, string, string)) {
 	methods := []string{"write", "hardlink"}
 	if runtime.GOOS == "darwin" {
 		methods = append(methods, "clone")
@@ -89,9 +98,8 @@ func BenchmarkLoad(b *testing.B) {
 	}
 	for _, method := range methods {
 		for _, mode := range []string{"serial", "cleanup", "lookahead", "mixed-late", "mispredict"} {
-			b.Run(fmt.Sprintf("%s/%s/slots=%d/files=%d/read=%d/cold=%t/latency=%s", method, mode, cfg.slots, cfg.files, cfg.readPercent, cfg.cold, cfg.delay), func(b *testing.B) {
-				cfg.bench(b, method, mode)
-			})
+			name := fmt.Sprintf("%s/%s/slots=%d/files=%d/%s/cold=%t/latency=%s", method, mode, w.slots, w.files, detail, w.cold, w.delay)
+			b.Run(name, func(b *testing.B) { bench(b, method, mode) })
 		}
 	}
 }
@@ -120,6 +128,20 @@ func (w workload) bench(b *testing.B, method, mode string) {
 		marker := f.tree(1, 64, uint64(i+1))
 		roots[i] = f.record(&re.Directory{Files: f.dirs[marker].Files, Directories: []*re.DirectoryNode{{Name: "sdk", Digest: nested.GetProto()}}})
 	}
+	w.measure(b, method, mode, loadCase{source: f, template: sdkKey, roots: roots, run: w.hashInputs})
+}
+
+// Both workloads use the same materialization, scheduling and drain path.
+type loadCase struct {
+	source   *fixture
+	template digest.Digest
+	roots    [3]digest.Digest
+	run      func(ctx context.Context, dir string, turn int, offer func() error) error
+	collect  func(string) error
+}
+
+func (w workload) measure(b *testing.B, method, mode string, job loadCase) {
+	f := job.source
 	budget, err := NewIOBudget(8, 4, 2)
 	if err != nil {
 		b.Fatal(err)
@@ -129,9 +151,9 @@ func (w workload) bench(b *testing.B, method, mode string) {
 	switch method {
 	case "hardlink":
 		// Only for a trusted read-only comparison. Never use as a clone fallback.
-		files = cas.NewHardlinkingFileFetcher(files, openDirectory(b, b.TempDir()), w.files+3, 1<<30, eviction.NewLRUSet[string]())
+		files = cas.NewHardlinkingFileFetcher(files, openDirectory(b, b.TempDir()), len(f.data), 1<<30, eviction.NewLRUSet[string]())
 	case "clone", "template":
-		files, err = NewBoundedCloneCache(files, openDirectory(b, b.TempDir()), CacheLimits{Files: w.files + 3, Bytes: 1 << 30, MaxFileSize: 1 << 20})
+		files, err = NewBoundedCloneCache(files, openDirectory(b, b.TempDir()), CacheLimits{Files: len(f.data), Bytes: 1 << 30, MaxFileSize: 1 << 30})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -139,7 +161,7 @@ func (w workload) bench(b *testing.B, method, mode string) {
 			if w.cold {
 				b.Skip("templates require explicit provisioning")
 			}
-			templates, err = BuildTemplates(b.Context(), b.TempDir(), []digest.Digest{sdkKey}, f, files, budget)
+			templates, err = BuildTemplates(b.Context(), b.TempDir(), []digest.Digest{job.template}, f, files, budget)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -169,7 +191,7 @@ func (w workload) bench(b *testing.B, method, mode string) {
 		})
 	}
 	if !w.cold {
-		for i, d := range roots {
+		for i, d := range job.roots {
 			l := Lease{ID: "warmup", Generation: uint64(i + 1)}
 			if err := stores[0].Prepare(b.Context(), l, d); err != nil {
 				b.Fatal(err)
@@ -187,7 +209,7 @@ func (w workload) bench(b *testing.B, method, mode string) {
 	for i := range stores {
 		wg.Go(func() {
 			slot := New(metrics[i])
-			err := w.run(b.Context(), slot, stores[i], mode, roots, waits[i*b.N:(i+1)*b.N])
+			err := job.execute(b.Context(), slot, stores[i], mode, waits[i*b.N:(i+1)*b.N])
 			if err := errors.Join(err, slot.Close()); err != nil {
 				b.Error(err)
 			}
@@ -211,8 +233,8 @@ func (w workload) bench(b *testing.B, method, mode string) {
 	reportWaits(b, waits)
 }
 
-func (w workload) run(ctx context.Context, slot *Slot, s *NativeStorage, mode string, roots [3]digest.Digest, waits []time.Duration) error {
-	reads := (w.files*w.readPercent + 99) / 100
+func (job loadCase) execute(ctx context.Context, slot *Slot, s *NativeStorage, mode string, waits []time.Duration) error {
+	roots := job.roots
 	for i := range waits {
 		var hint *Hint
 		if i+1 < len(waits) && mode != "serial" && mode != "cleanup" {
@@ -230,33 +252,20 @@ func (w workload) run(ctx context.Context, slot *Slot, s *NativeStorage, mode st
 		start := time.Now()
 		a.Run = func(_ context.Context, l Lease) (Completion, error) {
 			waits[i] = time.Since(start)
-			dir := s.InputPath(l)
-			marker, err := os.ReadFile(filepath.Join(dir, "header-0000.h"))
-			if err != nil {
-				return Completion{}, err
-			}
-			if len(marker) != 64 || binary.BigEndian.Uint64(marker) != uint64(i%2+1) {
-				return Completion{}, errors.New("stale input root")
-			}
-			h := sha256.New()
-			for j := range reads {
-				if late != nil && j == reads/2 && !slot.OfferHint(l, *late) {
-					return Completion{}, errors.New("late hint refused")
+			err := job.run(ctx, s.InputPath(l), i, func() error {
+				if late != nil && !slot.OfferHint(l, *late) {
+					return errors.New("late hint refused")
 				}
-				k := j * w.files / reads
-				data, err := os.ReadFile(filepath.Join(dir, "sdk", "include", fmt.Sprintf("file-%06d", k)))
-				if err != nil {
-					return Completion{}, err
-				}
-				if len(data) < 8 || binary.BigEndian.Uint64(data) != uint64(k) {
-					return Completion{}, errors.New("incorrect input")
-				}
-				h.Write(data)
-			}
-			return Completion{Lease: l, Verified: true}, os.WriteFile(filepath.Join(dir, "out"), h.Sum(nil), 0600)
+				return nil
+			})
+			return Completion{Lease: l, Verified: err == nil}, err
 		}
 		a.UploadAndFlush = func(_ context.Context, c Completion) error {
-			_, err := os.ReadFile(filepath.Join(s.InputPath(c.Lease), "out"))
+			path := filepath.Join(s.InputPath(c.Lease), "out")
+			if job.collect != nil {
+				return job.collect(path)
+			}
+			_, err := os.ReadFile(path)
 			return err
 		}
 		if mode == "serial" {
@@ -270,4 +279,33 @@ func (w workload) run(ctx context.Context, slot *Slot, s *NativeStorage, mode st
 		}
 	}
 	return nil
+}
+
+func (w workload) hashInputs(_ context.Context, dir string, i int, offer func() error) error {
+	reads := (w.files*w.readPercent + 99) / 100
+	marker, err := os.ReadFile(filepath.Join(dir, "header-0000.h"))
+	if err != nil {
+		return err
+	}
+	if len(marker) != 64 || binary.BigEndian.Uint64(marker) != uint64(i%2+1) {
+		return errors.New("stale input root")
+	}
+	h := sha256.New()
+	for j := range reads {
+		if j == reads/2 {
+			if err := offer(); err != nil {
+				return err
+			}
+		}
+		k := j * w.files / reads
+		data, err := os.ReadFile(filepath.Join(dir, "sdk", "include", fmt.Sprintf("file-%06d", k)))
+		if err != nil {
+			return err
+		}
+		if len(data) < 8 || binary.BigEndian.Uint64(data) != uint64(k) {
+			return errors.New("incorrect input")
+		}
+		h.Write(data)
+	}
+	return os.WriteFile(filepath.Join(dir, "out"), h.Sum(nil), 0600)
 }
