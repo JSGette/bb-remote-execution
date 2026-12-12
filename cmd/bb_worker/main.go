@@ -516,6 +516,23 @@ func main() {
 						),
 					)
 
+					threadPool := pool.NewQuotaEnforcingFilePool(filePool,
+						runnerConfiguration.MaximumFilePoolFileCount,
+						runnerConfiguration.MaximumFilePoolSizeBytes)
+					if directory := runnerConfiguration.ExperimentalSectorArenaDirectory; directory != "" {
+						if virtualBuildDirectory == nil {
+							return status.Error(codes.InvalidArgument, "Sector arenas require a virtual build directory")
+						}
+						// Install outside file statistics and the uploader flush,
+						// but before publishing the response to the action cache.
+						buildExecutor, err = newArenaExecutor(buildExecutor, dependenciesGroup, directory,
+							runnerConfiguration.MaximumFilePoolFileCount, runnerConfiguration.MaximumFilePoolSizeBytes)
+						if err != nil {
+							return util.StatusWrap(err, "Failed to create sector arena")
+						}
+						threadPool = pool.EmptyFilePool
+					}
+
 					if len(runnerConfiguration.CostsPerSecond) > 0 {
 						buildExecutor = builder.NewCostComputingBuildExecutor(buildExecutor, runnerConfiguration.CostsPerSecond)
 					}
@@ -560,11 +577,7 @@ func main() {
 					buildClient := builder.NewBuildClient(
 						schedulerClient,
 						buildExecutor,
-						pool.NewQuotaEnforcingFilePool(
-							filePool,
-							runnerConfiguration.MaximumFilePoolFileCount,
-							runnerConfiguration.MaximumFilePoolSizeBytes,
-						),
+						threadPool,
 						clock.SystemClock,
 						workerID,
 						instanceNamePrefix,

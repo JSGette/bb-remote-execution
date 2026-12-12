@@ -365,6 +365,14 @@ message RunnerConfiguration {
   // build actions during execution.
   uint64 maximum_file_pool_size_bytes = 7;
 
+  // Experimental, virtual build directories only. If nonempty, use a
+  // private sparse file in this worker-only directory per execution
+  // thread instead of the shared file_pool. Each thread alternates two
+  // banks of maximum_file_pool_size_bytes (rounded up to 4 KiB). This
+  // also bounds cumulative sector allocations per action, including
+  // deleted files. The live file and byte quotas still apply.
+  string experimental_sector_arena_directory = 17;
+
   // Additional fields that need to be attached to the ID of the worker,
   // as announced to the scheduler. In addition to the labels specified,
   // one named "thread" is added automatically in case concurrency > 1.

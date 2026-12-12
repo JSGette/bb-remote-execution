@@ -1,9 +1,10 @@
 load("@com_github_buildbarn_bb_storage//tools:container.bzl", "container_push_official", "multiarch_go_image")
-load("@rules_go//go:def.bzl", "go_binary", "go_library")
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 go_library(
     name = "bb_worker_lib",
     srcs = [
+        "arena.go",
         "main.go",
         "main_nonunix.go",
         "main_unix.go",
@@ -15,7 +16,9 @@ go_library(
         "//pkg/cas",
         "//pkg/cleaner",
         "//pkg/clock",
+        "//pkg/filesystem/access",
         "//pkg/filesystem/pool",
+        "//pkg/filesystem/pool/arena",
         "//pkg/filesystem/virtual",
         "//pkg/filesystem/virtual/configuration",
         "//pkg/proto/completedactionlogger",
@@ -78,4 +81,23 @@ container_push_official(
     name = "bb_worker_container_push",
     component = "bb-worker",
     image = ":bb_worker_container",
+)
+
+go_test(
+    name = "bb_worker_test",
+    srcs = ["arena_test.go"],
+    embed = [":bb_worker_lib"],
+    deps = [
+        "//pkg/builder",
+        "//pkg/filesystem/access",
+        "//pkg/filesystem/pool",
+        "//pkg/filesystem/pool/arena",
+        "//pkg/proto/remoteworker",
+        "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_go_proto",
+        "@com_github_buildbarn_bb_storage//pkg/digest",
+        "@com_github_buildbarn_bb_storage//pkg/program",
+        "@com_github_stretchr_testify//require",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+    ],
 )
