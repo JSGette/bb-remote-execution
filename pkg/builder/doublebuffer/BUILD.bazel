@@ -1,0 +1,19 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "doublebuffer",
+    srcs = ["slot.go"],
+    importpath = "github.com/buildbarn/bb-remote-execution/pkg/builder/doublebuffer",
+    visibility = ["//visibility:public"],
+    deps = ["@com_github_buildbarn_bb_storage//pkg/digest"],
+)
+
+go_test(
+    name = "doublebuffer_test",
+    srcs = ["slot_test.go"],
+    embed = [":doublebuffer"],
+    deps = [
+        "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_go_proto",
+        "@com_github_buildbarn_bb_storage//pkg/digest",
+    ],
+)
