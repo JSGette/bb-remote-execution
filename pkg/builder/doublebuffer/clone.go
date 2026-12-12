@@ -53,6 +53,9 @@ func (c *CloneCache) GetFile(ctx context.Context, d digest.Digest, dst filesyste
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if d == digest.BadDigest {
+		return errors.New("missing file digest")
+	}
 	if d.GetSizeBytes() > c.maxFileSize {
 		return c.base.GetFile(ctx, d, dst, name, executable)
 	}

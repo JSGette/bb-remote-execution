@@ -222,6 +222,14 @@ func (s *Slot) Execute(ctx context.Context, a Action, next *Hint) (Completion, e
 	if next != nil && next.Context != nil && next.Context.Err() == nil && next.Root != digest.BadDigest {
 		s.stage(s.next, *next)
 	}
+	// If the caller recovers a callback panic, this slot must still
+	// refuse further assignments. Let the original panic propagate.
+	finished := false
+	defer func() {
+		if !finished && s.failure == nil {
+			s.quarantine(errors.New("execution interrupted before release"))
+		}
+	}()
 	result, err := a.Run(ctx, l)
 	if err != nil {
 		return Completion{}, s.quarantine(fmt.Errorf("run: %w", err))
@@ -233,6 +241,7 @@ func (s *Slot) Execute(ctx context.Context, a Action, next *Hint) (Completion, e
 		return Completion{}, s.quarantine(fmt.Errorf("upload and flush: %w", err))
 	}
 	s.retire(l)
+	finished = true
 	return result, nil
 }
 

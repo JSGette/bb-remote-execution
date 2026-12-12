@@ -95,45 +95,45 @@ func (s *NativeStorage) Prepare(ctx context.Context, l Lease, d digest.Digest) e
 	return err
 }
 
-// removeChildren assumes a quiescent tree. Walk relative to an open
+// removeTree assumes a quiescent tree. Walk relative to an open
 // descriptor, never follow symlinks, and fail closed at a device boundary.
+func removeTree(r *os.Root, name string, device uint64) error {
+	fi, err := r.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if uint64(fi.Sys().(*syscall.Stat_t).Dev) != device {
+		return errors.New("unexpected filesystem boundary")
+	}
+	if fi.IsDir() {
+		child, err := r.OpenRoot(name)
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(removeChildren(child, device), child.Close()); err != nil {
+			return err
+		}
+	}
+	return r.Remove(name)
+}
+
 func removeChildren(r *os.Root, device uint64) error {
 	f, err := r.Open(".")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	for {
-		names, err := f.Readdirnames(256)
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
+	// Snapshot names before unlinking. Directory offsets may change
+	// when entries are deleted between two readdir calls.
+	names, err := f.Readdirnames(-1)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := removeTree(r, name, device); err != nil {
 			return err
 		}
-		for _, name := range names {
-			fi, err := r.Lstat(name)
-			if err != nil {
-				return err
-			}
-			if uint64(fi.Sys().(*syscall.Stat_t).Dev) != device {
-				return errors.New("unexpected filesystem boundary")
-			}
-			if fi.IsDir() {
-				child, err := r.OpenRoot(name)
-				if err != nil {
-					return err
-				}
-				err = removeChildren(child, device)
-				if err = errors.Join(err, child.Close()); err != nil {
-					return err
-				}
-			}
-			if err := r.Remove(name); err != nil {
-				return err
-			}
-		}
 	}
+	return nil
 }
 
 func (s *NativeStorage) Clean(l Lease) error {
@@ -142,7 +142,8 @@ func (s *NativeStorage) Clean(l Lease) error {
 		if b.lease != l {
 			return errors.New("stale bank cleanup")
 		}
-		if err := removeChildren(b.root, b.device); err != nil {
+		// Unexpected siblings must survive and fail the emptiness check.
+		if err := removeTree(b.root, "root", b.device); err != nil {
 			return err
 		}
 	}

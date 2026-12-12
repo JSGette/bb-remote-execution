@@ -65,6 +65,7 @@ func (f *fixture) GetDirectory(ctx context.Context, key digest.Digest) (*re.Dire
 	}
 	return nil, os.ErrNotExist
 }
+
 func (f *fixture) GetFile(ctx context.Context, key digest.Digest, dir filesystem.Directory, name path.Component, executable bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -76,6 +77,7 @@ func (f *fixture) GetFile(ctx context.Context, key digest.Digest, dir filesystem
 	f.gets.Add(1)
 	return createFile(dir, name, data, executable)
 }
+
 func createFile(dir filesystem.Directory, name path.Component, data []byte, executable bool) error {
 	mode := os.FileMode(0444)
 	if executable {
@@ -285,6 +287,68 @@ func TestNativeRejectStaleCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.Clean(lease); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativePreservesUnexpectedSibling(t *testing.T) {
+	f := newFixture()
+	s, err := NewNativeStorage(t.TempDir(), f, f, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := action(f.tree(1, 8, 1))
+	var sibling string
+	a.Run = func(_ context.Context, l Lease) (Completion, error) {
+		sibling = filepath.Join(filepath.Dir(s.InputPath(l)), "unknown")
+		return Completion{Lease: l, Verified: true}, os.WriteFile(sibling, []byte("keep"), 0600)
+	}
+	slot := New(s)
+	if _, err := slot.Execute(t.Context(), a, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := slot.Close(); !errors.Is(err, ErrQuarantined) {
+		t.Fatalf("unexpected sibling did not quarantine the bank: %v", err)
+	}
+	if err := s.Close(); err == nil {
+		t.Fatal("expected a non-empty bank")
+	}
+	if data, err := os.ReadFile(sibling); err != nil || string(data) != "keep" {
+		t.Fatal(string(data), err)
+	}
+}
+
+func TestNativeRetryAfterMissingBlob(t *testing.T) {
+	f := newFixture()
+	d := f.tree(3, 64, 1)
+	missing, err := d.GetDigestFunction().NewDigestFromProto(f.dirs[d].Files[2].Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := f.data[missing]
+	delete(f.data, missing)
+	s, err := NewNativeStorage(t.TempDir(), f, f, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := New(s)
+	a := action(d)
+	a.Run = func(context.Context, Lease) (Completion, error) {
+		t.Fatal("ran with partial inputs")
+		return Completion{}, nil
+	}
+	if _, err := slot.Execute(t.Context(), a, nil); err == nil {
+		t.Fatal("missing blob accepted")
+	}
+	f.data[missing] = blob
+	c, err := slot.Execute(t.Context(), action(d), nil)
+	if err != nil || c.Lease.Bank != 0 || c.Lease.Generation != 2 {
+		t.Fatal(c, err)
+	}
+	if err := slot.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {

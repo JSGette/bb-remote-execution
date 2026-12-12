@@ -26,6 +26,7 @@ func (s testStorage) Prepare(ctx context.Context, l Lease, d digest.Digest) erro
 	}
 	return nil
 }
+
 func (s testStorage) Clean(l Lease) error {
 	if s.clean != nil {
 		return s.clean(l)
@@ -214,7 +215,7 @@ func TestHintWaitsForPreviousCleanAndJoinsOnMismatch(t *testing.T) {
 }
 
 func TestQuarantine(t *testing.T) {
-	for _, mode := range []string{"stale", "missing", "disconnect", "flush", "wrong-bank"} {
+	for _, mode := range []string{"stale", "missing", "disconnect", "flush", "wrong-bank", "wrong-id"} {
 		t.Run(mode, func(t *testing.T) {
 			var uploads, cleans atomic.Int32
 			s := New(testStorage{clean: func(Lease) error { cleans.Add(1); return nil }})
@@ -225,6 +226,8 @@ func TestQuarantine(t *testing.T) {
 					return Completion{}, context.Canceled
 				case "stale":
 					l.Generation--
+				case "wrong-id":
+					l.ID = "different"
 				case "wrong-bank":
 					l.Bank = 1
 				}
@@ -284,5 +287,26 @@ func TestCleanupFailureAndCommandFailure(t *testing.T) {
 		if err := s.Close(); !errors.Is(err, failed) {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestRecoveredRunnerPanicQuarantinesSlot(t *testing.T) {
+	var cleans atomic.Int32
+	s := New(testStorage{clean: func(Lease) error { cleans.Add(1); return nil }})
+	a := action(root("x"))
+	a.Run = func(context.Context, Lease) (Completion, error) { panic("crash") }
+	func() {
+		defer func() {
+			if recover() != "crash" {
+				t.Fatal("runner panic lost")
+			}
+		}()
+		_, _ = s.Execute(t.Context(), a, nil)
+	}()
+	if _, err := s.Execute(t.Context(), action(a.Root), nil); !errors.Is(err, ErrQuarantined) {
+		t.Fatal(err)
+	}
+	if err := s.Close(); !errors.Is(err, ErrQuarantined) || cleans.Load() != 0 {
+		t.Fatal("unexpected release after panic", err)
 	}
 }
