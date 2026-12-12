@@ -16,6 +16,8 @@ within-pair ratios minus one was −2.42%. The reported times are Bazel
 elapsed times including analysis and result downloads. A separate smoke
 test of the bootstrap script overlapped a Go cross-build and is excluded.
 
+See also the [larger Abseil C++ comparison](linux-bazel-abseil.md).
+
 ## What ran
 
 - Bazel 8.4.2, GCC 14.2, Go 1.27.4, four-CPU quota, two concurrent actions,
