@@ -7,6 +7,7 @@ go_library(
         "clone.go",
         "native.go",
         "slot.go",
+        "templates.go",
     ],
     importpath = "github.com/buildbarn/bb-remote-execution/pkg/builder/doublebuffer",
     visibility = ["//visibility:public"],
@@ -30,6 +31,7 @@ go_test(
         "clone_test.go",
         "native_test.go",
         "slot_test.go",
+        "templates_test.go",
     ],
     embed = [":doublebuffer"],
     deps = [

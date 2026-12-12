@@ -18,6 +18,13 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// InputDirectoryCloner is an optional capability of a DirectoryFetcher.
+// A hit must install a private, complete subtree with the same contents
+// and permissions as a normal walk. A miss must leave the parent unchanged.
+type InputDirectoryCloner interface {
+	TryCloneInputDirectory(context.Context, digest.Digest, filesystem.Directory, path.Component) (bool, error)
+}
+
 type naiveBuildDirectoryOptions struct {
 	directoryFetcher     re_cas.DirectoryFetcher
 	fileFetcher          re_cas.FileFetcher
@@ -125,6 +132,15 @@ func (d *naiveBuildDirectory) mergeDirectoryContents(ctx context.Context, group 
 		childDigest, err := digestFunction.NewDigestFromProto(directory.Digest)
 		if err != nil {
 			return util.StatusWrapf(err, "Failed to extract digest for input directory %#v", childPathTrace.GetUNIXString())
+		}
+		if cloner, ok := options.directoryFetcher.(InputDirectoryCloner); ok {
+			cloned, err := cloner.TryCloneInputDirectory(ctx, childDigest, inputDirectory, component)
+			if err != nil {
+				return util.StatusWrapf(err, "Failed to clone input directory %#v", childPathTrace.GetUNIXString())
+			}
+			if cloned {
+				continue
+			}
 		}
 		if err := inputDirectory.Mkdir(component, 0o777); err != nil {
 			return util.StatusWrapf(err, "Failed to create input directory %#v", childPathTrace.GetUNIXString())
