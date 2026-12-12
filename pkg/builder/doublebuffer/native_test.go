@@ -434,3 +434,29 @@ func TestCloneIsolationAcrossBanksAndGenerations(t *testing.T) {
 		t.Fatalf("expected all three inputs from one cache fill, got %d", f.gets.Load())
 	}
 }
+
+func TestCleanupRejectsDeviceMismatch(t *testing.T) {
+	f := newFixture()
+	s, err := NewNativeStorage(t.TempDir(), f, f, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := Lease{ID: "test"}
+	if err := s.Prepare(t.Context(), l, f.tree(1, 8, 1)); err != nil {
+		t.Fatal(err)
+	}
+	s.banks[0].device++
+	if err := s.Clean(l); err == nil {
+		t.Fatal("crossed filesystem boundary")
+	}
+	if _, err := os.Stat(filepath.Join(s.InputPath(l), "header-0000.h")); err != nil {
+		t.Fatal(err)
+	}
+	s.banks[0].device--
+	if err := s.Clean(l); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

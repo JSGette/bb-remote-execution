@@ -17,6 +17,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/filesystem"
 	"github.com/buildbarn/bb-storage/pkg/filesystem/path"
 	"golang.org/x/sync/semaphore"
+	"golang.org/x/sys/unix"
 )
 
 // NativeStorage runs Buildbarn's eager input walker under a new private
@@ -27,6 +28,7 @@ type NativeStorage struct {
 	dirs      cas.DirectoryFetcher
 	files     cas.FileFetcher
 	downloads *semaphore.Weighted
+	budget    *IOBudget
 	banks     [2]nativeBank
 }
 
@@ -39,14 +41,29 @@ type nativeBank struct {
 // NewNativeStorage creates two persistent directories under a new temporary
 // directory. Existing data in parent is never adopted or cleaned.
 func NewNativeStorage(parent string, dirs cas.DirectoryFetcher, files cas.FileFetcher, parallelism int64) (*NativeStorage, error) {
-	if dirs == nil || files == nil || parallelism <= 0 {
+	budget, err := NewIOBudget(parallelism, max(1, parallelism/2), 1)
+	if err != nil {
+		return nil, err
+	}
+	return NewNativeStorageWithBudget(parent, dirs, files, budget)
+}
+
+// NewNativeStorageWithBudget shares limits across execution slots. The
+// local semaphore only bounds the number of goroutines spawned per walk.
+func NewNativeStorageWithBudget(parent string, dirs cas.DirectoryFetcher, files cas.FileFetcher, budget *IOBudget) (*NativeStorage, error) {
+	if dirs == nil || files == nil || budget == nil || budget.concurrency <= 0 {
 		return nil, errors.New("invalid native storage configuration")
 	}
 	dir, err := os.MkdirTemp(parent, "bb-banks-")
 	if err != nil {
 		return nil, err
 	}
-	s := &NativeStorage{parent: dir, dirs: dirs, files: files, downloads: semaphore.NewWeighted(parallelism)}
+	s := &NativeStorage{
+		parent: dir, budget: budget,
+		dirs:      limitedDirectories{dirs, budget},
+		files:     limitedFiles{files, budget},
+		downloads: semaphore.NewWeighted(budget.concurrency),
+	}
 	for i := range s.banks {
 		bank := filepath.Join(dir, fmt.Sprint(i))
 		if err := os.Mkdir(bank, 0700); err != nil {
@@ -95,61 +112,84 @@ func (s *NativeStorage) Prepare(ctx context.Context, l Lease, d digest.Digest) e
 	return err
 }
 
-// removeTree assumes a quiescent tree. Walk relative to an open
-// descriptor, never follow symlinks, and fail closed at a device boundary.
-func removeTree(r *os.Root, name string, device uint64) error {
-	fi, err := r.Lstat(name)
-	if err != nil {
+// removeTree only accepts a single component obtained from readdir or
+// the constant "root". Every descent uses O_NOFOLLOW on a quiescent tree.
+// Check device and inode on the opened descriptor before deleting children.
+func removeTree(parent int, name string, device uint64) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
-	if uint64(fi.Sys().(*syscall.Stat_t).Dev) != device {
+	if uint64(st.Dev) != device {
 		return errors.New("unexpected filesystem boundary")
 	}
-	if fi.IsDir() {
-		child, err := r.OpenRoot(name)
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return unix.Unlinkat(parent, name, 0)
+	}
+	for {
+		fd, err := unix.Openat(parent, name, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return err
 		}
-		if err := errors.Join(removeChildren(child, device), child.Close()); err != nil {
+		child := os.NewFile(uintptr(fd), name)
+		removed, err := removeChildren(child, device, st.Ino)
+		if err := errors.Join(err, child.Close()); err != nil {
+			return err
+		}
+		err = unix.Unlinkat(parent, name, unix.AT_REMOVEDIR)
+		// Deletion can shift readdir offsets. Rescan only when entries
+		// remain and the previous pass actually made progress.
+		if err != unix.ENOTEMPTY || !removed {
 			return err
 		}
 	}
-	return r.Remove(name)
 }
 
-func removeChildren(r *os.Root, device uint64) error {
-	f, err := r.Open(".")
-	if err != nil {
-		return err
+func removeChildren(dir *os.File, device uint64, inode uint64) (bool, error) {
+	fd := int(dir.Fd())
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return false, err
 	}
-	// Snapshot names before unlinking. Directory offsets may change
-	// when entries are deleted between two readdir calls.
-	names, err := f.Readdirnames(-1)
-	if err := errors.Join(err, f.Close()); err != nil {
-		return err
+	if uint64(st.Dev) != device || st.Ino != inode {
+		return false, errors.New("directory changed during cleanup")
 	}
-	for _, name := range names {
-		if err := removeTree(r, name, device); err != nil {
-			return err
+	removed := false
+	for {
+		names, err := dir.Readdirnames(256)
+		if err != nil && err != io.EOF {
+			return false, err
+		}
+		for _, name := range names {
+			if err := removeTree(fd, name, device); err != nil {
+				return false, fmt.Errorf("remove %q: %w", name, err)
+			}
+			removed = true
+		}
+		if err == io.EOF {
+			return removed, nil
 		}
 	}
-	return nil
 }
 
 func (s *NativeStorage) Clean(l Lease) error {
 	b := &s.banks[l.Bank]
-	if b.lease.ID != "" {
-		if b.lease != l {
-			return errors.New("stale bank cleanup")
-		}
-		// Unexpected siblings must survive and fail the emptiness check.
-		if err := removeTree(b.root, "root", b.device); err != nil {
-			return err
-		}
+	if b.lease.ID != "" && b.lease != l {
+		return errors.New("stale bank cleanup")
 	}
+	if err := s.budget.cleaners.Acquire(context.Background(), 1); err != nil {
+		return err
+	}
+	defer s.budget.cleaners.Release(1)
 	f, err := b.root.Open(".")
 	if err != nil {
 		return err
+	}
+	if b.lease.ID != "" {
+		// Unexpected siblings must survive and fail the emptiness check.
+		if err := removeTree(int(f.Fd()), "root", b.device); err != nil {
+			return errors.Join(err, f.Close())
+		}
 	}
 	_, err = f.Readdirnames(1)
 	if closeErr := f.Close(); closeErr != nil {

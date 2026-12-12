@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "doublebuffer",
     srcs = [
+        "budget.go",
         "clone.go",
         "native.go",
         "slot.go",
@@ -12,10 +13,12 @@ go_library(
     deps = [
         "//pkg/builder",
         "//pkg/cas",
+        "@bazel_remote_apis//build/bazel/remote/execution/v2:remote_execution_go_proto",
         "@com_github_buildbarn_bb_storage//pkg/digest",
         "@com_github_buildbarn_bb_storage//pkg/filesystem",
         "@com_github_buildbarn_bb_storage//pkg/filesystem/path",
         "@org_golang_x_sync//semaphore",
+        "@org_golang_x_sys//unix",
     ],
 )
 
@@ -23,6 +26,7 @@ go_test(
     name = "doublebuffer_test",
     srcs = [
         "benchmark_test.go",
+        "budget_test.go",
         "clone_test.go",
         "native_test.go",
         "slot_test.go",
