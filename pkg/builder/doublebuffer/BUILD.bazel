@@ -22,6 +22,7 @@ go_library(
 go_test(
     name = "doublebuffer_test",
     srcs = [
+        "benchmark_test.go",
         "native_test.go",
         "slot_test.go",
     ],
