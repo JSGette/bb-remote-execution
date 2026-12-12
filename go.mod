@@ -13,7 +13,7 @@ require (
 	github.com/bazelbuild/buildtools v0.0.0-20260904073137-eaa4d125b423
 	github.com/bazelbuild/remote-apis v0.0.0-20261110225606-e0c0554bfc8a
 	github.com/bazelbuild/rules_go v0.65.0
-	github.com/buildbarn/bb-storage v0.0.0-20261120194511-c307abb24d87
+	github.com/buildbarn/bb-storage v0.0.0-20261126111718-c372524a001a
 	github.com/buildbarn/go-xdr v0.0.0-20261005144839-a2095890273e
 	github.com/golang/protobuf v1.5.4
 	github.com/google/uuid v1.6.0
