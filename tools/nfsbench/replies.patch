@@ -1,0 +1,68 @@
+diff --git a/pkg/rpcserver/server.go b/pkg/rpcserver/server.go
+index 842b01b..60cd689 100644
+--- a/pkg/rpcserver/server.go
++++ b/pkg/rpcserver/server.go
+@@ -7,6 +7,7 @@ import (
+ 	"encoding/binary"
+ 	"errors"
+ 	"io"
++	"sync"
+ 
+ 	"github.com/buildbarn/go-xdr/pkg/protocols/rpcv2"
+ 
+@@ -35,6 +36,10 @@ type Service func(ctx context.Context, vers, proc uint32, parameters io.ReadClos
+ type Server struct {
+ 	services      map[uint32]Service
+ 	authenticator Authenticator
++
++	// Reuse serialized responses only. NFS session slots may still
++	// reference the original data after the RPC has completed.
++	largeReplies sync.Pool
+ }
+ 
+ // NewServer creates a new Server that is capable of accepting incoming
+@@ -201,8 +206,20 @@ func (ch *connectionHandler) readMessages() error {
+ 		}
+ 		replyReturnValueStartBytes := recordMarkerSizeBytes + replyRPCMessage.GetEncodedSizeBytes()
+ 		var replyBuffer *bytes.Buffer
++		var pooled bool
+ 		replyData, err := service(ctxWithAuth, callBody.Vers, callBody.Proc, &rc, func(sizeBytes int) io.Writer {
+-			replyBuffer = bytes.NewBuffer(make([]byte, replyReturnValueStartBytes, replyReturnValueStartBytes+sizeBytes))
++			capacity := replyReturnValueStartBytes + sizeBytes
++			pooled = capacity >= 4096 && capacity <= 260<<10
++			if pooled {
++				replyBuffer, _ = server.largeReplies.Get().(*bytes.Buffer)
++				if replyBuffer != nil && replyBuffer.Cap() == capacity {
++					replyBuffer.Reset()
++					// Reserve space for the record marker and RPC header.
++					replyBuffer.Write(replyBuffer.AvailableBuffer()[:replyReturnValueStartBytes])
++					return replyBuffer
++				}
++			}
++			replyBuffer = bytes.NewBuffer(make([]byte, replyReturnValueStartBytes, capacity))
+ 			return replyBuffer
+ 		})
+ 		cancelContext()
+@@ -222,6 +239,9 @@ func (ch *connectionHandler) readMessages() error {
+ 		binary.BigEndian.PutUint32(reply, uint32(len(reply)-recordMarkerSizeBytes)|0x80000000)
+ 
+ 		_, err = ch.writer.Write(reply)
++		if pooled && replyBuffer.Cap() <= 260<<10 {
++			server.largeReplies.Put(replyBuffer)
++		}
+ 		return err
+ 	}
+ }
+diff --git a/pkg/rpcserver/server_test.go b/pkg/rpcserver/server_test.go
+index f6e5b2c..8cf0406 100644
+--- a/pkg/rpcserver/server_test.go
++++ b/pkg/rpcserver/server_test.go
+@@ -467,7 +467,7 @@ func TestServer(t *testing.T) {
+ 		requestReady := make(chan struct{})
+ 		close(requestReady)
+ 		var expectedCapacities, actualCapacities []int
+-		sizes := []int{0, 32, 1 << 20, 32, 4095, 4096, 4097, 0}
++		sizes := []int{0, 32, 1 << 20, 32, 4095, 4096, 4097, 4097, 4096, 32768, 32768, 4096, 0}
+ 		authenticator.EXPECT().Authenticate(gomock.Any(), &rpcv2.OpaqueAuth{}, &rpcv2.OpaqueAuth{}).
+ 			DoAndReturn(func(ctx context.Context, credentials, verifier *rpcv2.OpaqueAuth) (context.Context, rpcv2.OpaqueAuth, rpcv2.AuthStat) {
+ 				return ctx, rpcv2.OpaqueAuth{}, rpcv2.AUTH_OK

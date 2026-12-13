@@ -1,0 +1,90 @@
+diff --git a/pkg/runtime/opaque.go b/pkg/runtime/opaque.go
+index d880718..431f165 100644
+--- a/pkg/runtime/opaque.go
++++ b/pkg/runtime/opaque.go
+@@ -57,15 +57,27 @@ func WriteFixedLengthOpaque(w io.Writer, b []byte) (int64, error) {
+ 	return writePadding(w, int64(nData))
+ }
+ 
+-func copyVariableLengthOpaque(r io.Reader, w io.Writer, maximumSizeBytes uint32) (int64, error) {
++func readOpaqueLength(r io.Reader, maximumSizeBytes uint32) (uint32, int64, error) {
+ 	length, nTotal, err := ReadUnsignedInt(r)
+ 	if err != nil || length == 0 {
+-		return nTotal, err
++		return 0, nTotal, err
+ 	}
+ 	if length > maximumSizeBytes {
+-		return nTotal, fmt.Errorf("size of %d bytes exceeds field's maximum of %d bytes", length, maximumSizeBytes)
++		return 0, nTotal, fmt.Errorf("size of %d bytes exceeds field's maximum of %d bytes", length, maximumSizeBytes)
+ 	}
+ 
++	return length, nTotal, nil
++}
++
++func copyVariableLengthOpaque(r io.Reader, w io.Writer, maximumSizeBytes uint32) (int64, error) {
++	length, nTotal, err := readOpaqueLength(r, maximumSizeBytes)
++	if err != nil || length == 0 {
++		return nTotal, err
++	}
++	return copyOpaqueBody(r, w, length, nTotal)
++}
++
++func copyOpaqueBody(r io.Reader, w io.Writer, length uint32, nTotal int64) (int64, error) {
+ 	nCopied, err := io.CopyN(w, r, int64(length))
+ 	nTotal += nCopied
+ 	if err != nil {
+@@ -79,8 +91,25 @@ func copyVariableLengthOpaque(r io.Reader, w io.Writer, maximumSizeBytes uint32)
+ 
+ // ReadVariableLengthOpaque reads an XDR encoded variable length opaque value.
+ func ReadVariableLengthOpaque(r io.Reader, maximumSizeBytes uint32) ([]byte, int64, error) {
++	length, n, err := readOpaqueLength(r, maximumSizeBytes)
++	if err != nil || length == 0 {
++		return nil, n, err
++	}
++	// Avoid bytes.Buffer growth and copies for typical NFS handles and
++	// writes. Bound speculative allocation for lengths from the wire.
++	if length <= 256<<10 {
++		data := make([]byte, length)
++		count, err := ReadFixedLengthOpaque(r, data)
++		if err != nil {
++			if err == io.EOF {
++				err = io.ErrUnexpectedEOF
++			}
++			return nil, n + count, err
++		}
++		return data, n + count, nil
++	}
+ 	b := bytes.NewBuffer(nil)
+-	n, err := copyVariableLengthOpaque(r, b, maximumSizeBytes)
++	n, err = copyOpaqueBody(r, b, length, n)
+ 	if err != nil {
+ 		return nil, n, err
+ 	}
+diff --git a/pkg/runtime/opaque_test.go b/pkg/runtime/opaque_test.go
+index 657d1c9..43f12b8 100644
+--- a/pkg/runtime/opaque_test.go
++++ b/pkg/runtime/opaque_test.go
+@@ -305,3 +305,23 @@ func TestWriteVariableLengthOpaque(t *testing.T) {
+ 		require.Equal(t, []byte{0, 0, 0, 7, 1, 2, 3, 4, 5, 6, 7, 0}, b.Bytes())
+ 	})
+ }
++
++func TestOpaqueAllocationBoundary(t *testing.T) {
++	for _, size := range []int{0, 8, 32768, 262143, 262144, 262145} {
++		var wire bytes.Buffer
++		var data []byte
++		if size > 0 {
++			data = bytes.Repeat([]byte{0xab}, size)
++		}
++		n, err := runtime.WriteVariableLengthOpaque(&wire, uint32(size), data)
++		require.NoError(t, err)
++		encoded := wire.Bytes()
++		got, count, err := runtime.ReadVariableLengthOpaque(bytes.NewReader(encoded), uint32(size))
++		require.NoError(t, err)
++		require.Equal(t, n, count)
++		require.Equal(t, data, got)
++		_, count, err = runtime.ReadVariableLengthOpaque(bytes.NewReader(encoded[:n-1]), uint32(size))
++		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
++		require.Equal(t, n-1, count)
++	}
++}

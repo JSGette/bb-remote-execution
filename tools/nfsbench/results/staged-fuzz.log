@@ -1,0 +1,18 @@
+fuzz: elapsed: 0s, gathering baseline coverage: 0/125 completed
+fuzz: elapsed: 1s, gathering baseline coverage: 125/125 completed, now fuzzing with 3 workers
+fuzz: elapsed: 3s, execs: 38210 (12736/sec), new interesting: 0 (total: 125)
+fuzz: elapsed: 6s, execs: 73819 (11868/sec), new interesting: 2 (total: 127)
+fuzz: elapsed: 9s, execs: 110194 (12125/sec), new interesting: 2 (total: 127)
+fuzz: elapsed: 12s, execs: 153940 (14583/sec), new interesting: 2 (total: 127)
+fuzz: elapsed: 15s, execs: 187299 (11118/sec), new interesting: 2 (total: 127)
+fuzz: elapsed: 18s, execs: 224024 (12241/sec), new interesting: 2 (total: 127)
+fuzz: elapsed: 21s, execs: 267418 (14464/sec), new interesting: 2 (total: 127)
+fuzz: elapsed: 24s, execs: 301106 (11230/sec), new interesting: 2 (total: 127)
+fuzz: elapsed: 27s, execs: 338562 (12488/sec), new interesting: 2 (total: 127)
+fuzz: elapsed: 30s, execs: 382808 (14747/sec), new interesting: 2 (total: 127)
+fuzz: elapsed: 33s, execs: 417644 (11613/sec), new interesting: 2 (total: 127)
+fuzz: elapsed: 36s, execs: 454576 (12312/sec), new interesting: 2 (total: 127)
+fuzz: elapsed: 39s, execs: 496897 (14104/sec), new interesting: 2 (total: 127)
+fuzz: elapsed: 40s, execs: 508601 (10819/sec), new interesting: 2 (total: 127)
+PASS
+ok  	github.com/buildbarn/bb-remote-execution/tools/nfsbench	40.094s
